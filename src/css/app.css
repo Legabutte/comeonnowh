@@ -216,12 +216,15 @@ button, input, select, textarea { font: inherit; color: inherit; }
   padding: 18px 16px 40px;
 }
 .main { flex: 1; min-width: 0; padding: 22px 26px 72px; }
-.main-inner { max-width: 1180px; margin: 0 auto; }
+.main-inner { max-width: 1180px; margin: 0 auto; min-width: 0; }
 
 @media (max-width: 940px) {
-  .workspace { flex-direction: column; }
+  /* Stretch is essential here: with the base `align-items: flex-start` still in
+     force, a column flex container sizes children to their content width, so a
+     wide table would widen `.main` and scroll the whole page sideways. */
+  .workspace { flex-direction: column; align-items: stretch; }
   .sidebar { width: 100%; position: static; max-height: none; border-right: 0; border-bottom: 1px solid var(--border); }
-  .main { padding: 18px 14px 60px; }
+  .main { padding: 18px 14px 60px; width: 100%; }
 }
 
 /* ------------------------------------------------------------- controls */
@@ -554,6 +557,26 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
 .tt-swatch--forecast { background: var(--series-2); }
 .tt-swatch--fitted { background: var(--series-3); }
 .tt-note { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 11.5px; line-height: 1.45; }
+
+/* ---------------------------------------------------------------- toast */
+
+.toast-stack {
+  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+  z-index: 100; display: flex; flex-direction: column; gap: 8px; align-items: center;
+  pointer-events: none;
+}
+.toast {
+  display: flex; align-items: center; gap: 12px;
+  background: var(--surface-1); color: var(--text-primary);
+  border: 1px solid var(--border-strong); border-radius: var(--radius);
+  box-shadow: var(--shadow-lg); padding: 10px 12px 10px 15px;
+  font-size: 13px; max-width: min(92vw, 520px);
+  pointer-events: auto;
+  animation: toast-in .18s ease-out;
+}
+.toast-text { flex: 1; min-width: 0; }
+@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+.toast.is-leaving { opacity: 0; transform: translateY(8px); transition: opacity .18s, transform .18s; }
 
 /* --------------------------------------------------------- misc pieces */
 

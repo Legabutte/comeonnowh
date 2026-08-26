@@ -1347,14 +1347,93 @@
     const s = String(v == null ? '' : v);
     return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   }
+  /**
+   * Offer a CSV. Some embedding contexts (a sandboxed iframe, for one) make a
+   * page-initiated download inert, so the toast always carries a clipboard
+   * fallback rather than leaving the user with nothing.
+   */
   function download(name, rows) {
     const csv = rows.map((r) => r.map(csvEscape).join(',')).join('\n');
-    const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = name;
-    document.body.appendChild(a); a.click();
-    setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 0);
+    let downloaded = false;
+    try {
+      const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = name; a.rel = 'noopener';
+      document.body.appendChild(a); a.click();
+      setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 0);
+      downloaded = true;
+    } catch (e) { downloaded = false; }
+    showToast(
+      downloaded ? 'Saved ' + name + '. Blocked by your browser?' : 'Download unavailable here.',
+      'Copy CSV',
+      function (btn) { copyText(csv, btn); }
+    );
+  }
+
+  function copyText(text, btn) {
+    function done(okState) {
+      if (!btn) return;
+      btn.textContent = okState ? 'Copied' : 'Press Ctrl+C';
+      btn.disabled = okState;
+    }
+    if (global.navigator && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { fallback(); });
+    } else fallback();
+
+    function fallback() {
+      // execCommand is deprecated but remains the only route when the async
+      // clipboard API is unavailable or permission is refused.
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:50%;left:50%;width:1px;height:1px;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      document.body.removeChild(ta);
+      done(ok);
+    }
+  }
+
+  function showToast(message, actionLabel, action) {
+    let stack = $('#toast-stack');
+    if (!stack) {
+      stack = document.createElement('div');
+      stack.id = 'toast-stack';
+      stack.className = 'toast-stack';
+      stack.setAttribute('role', 'status');
+      stack.setAttribute('aria-live', 'polite');
+      document.body.appendChild(stack);
+    }
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.innerHTML = '<span class="toast-text">' + esc(message) + '</span>';
+    if (actionLabel) {
+      const btn = document.createElement('button');
+      btn.className = 'btn';
+      btn.textContent = actionLabel;
+      btn.addEventListener('click', function () { action(btn); });
+      el.appendChild(btn);
+    }
+    const close = document.createElement('button');
+    close.className = 'btn btn--ghost btn--icon';
+    close.setAttribute('aria-label', 'Dismiss');
+    close.innerHTML = '&times;';
+    close.addEventListener('click', function () { dismiss(); });
+    el.appendChild(close);
+    stack.appendChild(el);
+
+    let timer = setTimeout(dismiss, 9000);
+    el.addEventListener('pointerenter', function () { clearTimeout(timer); });
+    el.addEventListener('pointerleave', function () { timer = setTimeout(dismiss, 3000); });
+    function dismiss() {
+      clearTimeout(timer);
+      if (!el.parentNode) return;
+      el.classList.add('is-leaving');
+      setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 200);
+    }
   }
   function slug(s) { return String(s).replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase() || 'series'; }
 

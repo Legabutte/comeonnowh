@@ -9,6 +9,9 @@ const path = require('path');
 const SRC = path.join(__dirname, 'src');
 const OUT_DIR = path.join(__dirname, 'dist');
 const OUT = path.join(OUT_DIR, 'forecast-studio.html');
+// Artifact hosting wraps the file in its own <!doctype>/<head>/<body>, so that
+// variant carries only the page content.
+const OUT_ARTIFACT = path.join(OUT_DIR, 'forecast-studio.artifact.html');
 
 const JS_FILES = [
   '00-core.js', '10-xlsx.js', '20-data.js', '30-stats.js',
@@ -37,5 +40,17 @@ if (html.indexOf('$$') === -1 && js.indexOf('$$') !== -1) throw new Error('Bundl
 fs.mkdirSync(OUT_DIR, { recursive: true });
 fs.writeFileSync(OUT, html);
 
+// --- artifact variant: title, styles, markup and script, with no document shell
+const bodyMatch = /<body>\n?([\s\S]*?)\n?<\/body>/.exec(html);
+const styleMatch = /<style>[\s\S]*?<\/style>/.exec(html);
+const titleMatch = /<title>[\s\S]*?<\/title>/.exec(html);
+if (!bodyMatch || !styleMatch || !titleMatch) throw new Error('Could not slice the document for the artifact build.');
+const artifact = [titleMatch[0], styleMatch[0], bodyMatch[1]].join('\n');
+// Word boundaries matter: <header> and <thead> must not read as a shell tag.
+if (/<!doctype\b|<html\b|<head\b|<body\b/i.test(artifact)) throw new Error('Artifact build still contains a document shell.');
+fs.writeFileSync(OUT_ARTIFACT, artifact);
+
 const kb = (Buffer.byteLength(html) / 1024).toFixed(0);
 console.log('Built ' + path.relative(process.cwd(), OUT) + '  (' + kb + ' KB, no external requests)');
+console.log('Built ' + path.relative(process.cwd(), OUT_ARTIFACT) +
+  '  (' + (Buffer.byteLength(artifact) / 1024).toFixed(0) + ' KB, artifact variant)');
