@@ -116,22 +116,33 @@
         etsNamed.push(['hw_mult_damped', { error: 'M', trend: 'A', damped: true, season: 'M' }, 'Holt–Winters multiplicative damped']);
       }
     }
+    const etsKey = (sp) => sp.error + (sp.damped ? 'Ad' : sp.trend) + sp.season;
     etsNamed.forEach(function (spec) {
       add(spec[0], 'Exponential smoothing', function (ty, tm) {
         const f = MD.fitETSModel(ty, tm, spec[1]);
         if (f) f.name = spec[2] + ' — ' + f.spec;
         return f;
       });
+      list[list.length - 1].etsKey = etsKey(spec[1]);
     });
 
     /* -- automatic ETS: the specification is chosen once, by AICc ------- */
     if (context && context.etsSpec) {
       const spec = context.etsSpec;
-      add('ets_auto', 'Exponential smoothing', function (ty, tm) {
-        const f = MD.fitETSModel(ty, tm, spec);
-        if (f) f.name = 'ETS (automatic) — ' + f.spec;
-        return f;
-      });
+      const key = etsKey(spec);
+      const already = list.find((e) => e.etsKey === key);
+      if (already) {
+        // The AICc search landed on a form that is already in the list by name.
+        // Listing it twice would fit the same model twice and clutter the
+        // leaderboard with a tied duplicate, so annotate the existing entry.
+        already.note = 'also the AICc-selected form';
+      } else {
+        add('ets_auto', 'Exponential smoothing', function (ty, tm) {
+          const f = MD.fitETSModel(ty, tm, spec);
+          if (f) f.name = 'ETS (automatic) — ' + f.spec;
+          return f;
+        });
+      }
     }
 
     /* -- ARIMA: orders chosen once, coefficients refit per window ------- */
@@ -404,7 +415,8 @@
         yRaw.slice(1), back(full.fitted).slice(1), scale.value
       );
       results.push({
-        id: entry.id, group: entry.group, model: full, cv: cv && cv.ok ? cv : null,
+        id: entry.id, group: entry.group, model: full, note: entry.note,
+        cv: cv && cv.ok ? cv : null,
         inSample: inSample,
         aicc: full.aicc, aic: full.aic, bic: full.bic, k: full.k
       });

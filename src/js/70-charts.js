@@ -357,7 +357,10 @@
       const crit = spec.crit;
       const n = v.length;
       if (!n) return;
-      const mx = Math.max(1.0, Math.max.apply(null, v.map(Math.abs)) * 1.15, crit * 1.5);
+      // Scale to the data rather than forcing ±1: a residual correlogram whose
+      // largest bar is 0.2 is unreadable on a full-range axis.
+      const peak = Math.max.apply(null, v.map(Math.abs));
+      const mx = Math.min(1.05, Math.max(peak * 1.18, crit * 2.0, 0.25));
       const f = frame(ctx, { yMin: -mx, yMax: mx, pad: { top: 10, right: 12, bottom: 26, left: 42 }, yTickCount: 4 });
       if (!f) return;
       const plot = f.plot, yScale = f.yScale;
@@ -406,7 +409,8 @@
       const panels = spec.panels;
       const k = panels.length;
       const gapY = 16;
-      const labelW = 66;
+      // Wide enough for the longest panel name ("Remainder") plus its range line.
+      const labelW = 82;
       const panelH = (ctx.h - gapY * (k - 1) - 24) / k;
       if (panelH < 24) return;
       const n = panels[0].values.length;

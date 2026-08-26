@@ -346,9 +346,11 @@
         'Screening the ' + out.source + ' with a robust MAD rule flags: ' + list +
         (out.hits.length > 5 ? ' and ' + (out.hits.length - 5) + ' more' : '') + '. ' +
         (extreme.length
-          ? extreme.length + ' of these are extreme (beyond 3.5 robust standard deviations). Check whether they are real events ' +
-            'or data errors — a single bad cell can drag a forecast a long way.'
-          : 'These are mild and are unlikely to distort the fit materially.'), 'outliers');
+          ? extreme.length + ' of these ' + (extreme.length === 1 ? 'is' : 'are') + ' extreme (beyond 3.5 robust standard ' +
+            'deviations). Check whether they are real events or data errors — a single bad cell can drag a forecast a long way.'
+          : out.hits.length === 1
+            ? 'It is mild and is unlikely to distort the fit materially.'
+            : 'These are mild and are unlikely to distort the fit materially.'), 'outliers');
     } else {
       addFinding('good', 'No outliers detected',
         'A robust MAD screen of the ' + out.source + ' finds nothing beyond the usual noise band. The history is clean.', 'outliers');
@@ -363,8 +365,8 @@
     }
 
     if (dd2.depth < -0.2) {
-      addFinding('info', 'Largest peak-to-trough fall of ' + pct(dd2.depth),
-        'The series fell ' + pct(dd2.depth) + ' from its peak at ' + periodLabel(meta, dd2.from) + ' to ' +
+      addFinding('info', 'Largest peak-to-trough fall of ' + (Math.abs(dd2.depth) * 100).toFixed(1) + '%',
+        'The series fell ' + (Math.abs(dd2.depth) * 100).toFixed(1) + '% from its peak at ' + periodLabel(meta, dd2.from) + ' to ' +
         periodLabel(meta, dd2.to) + '. Worth knowing when judging whether the interval widths look plausible.', 'drawdown');
     }
 
@@ -550,7 +552,10 @@
 
     // Order findings by importance
     const SEV_ORDER = { key: 0, risk: 1, warn: 2, info: 3, good: 4 };
-    findings.sort((a, b) => (SEV_ORDER[a.severity] || 9) - (SEV_ORDER[b.severity] || 9));
+    // `|| 9` would be wrong here: the highest priority is 0, which is falsy,
+    // and would sink the most important findings to the bottom of the list.
+    const rank = (sev) => (SEV_ORDER[sev] != null ? SEV_ORDER[sev] : 9);
+    findings.sort((a, b) => rank(a.severity) - rank(b.severity));
 
     return {
       name: meta.name || 'Series',

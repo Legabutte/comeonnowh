@@ -1,0 +1,151 @@
+# Forecast Studio
+
+Statistical analysis and automatic forecasting for time-series data, in one
+self-contained web page. No install, no server, no network access, no
+dependencies — the statistics, the spreadsheet reader and the charts are all
+implemented from scratch.
+
+**To use it: open `dist/forecast-studio.html` in any modern browser.**
+
+---
+
+## What it does
+
+1. **Load data.** Paste a block of cells straight from a spreadsheet (Ctrl-V
+   anywhere on the page works), drop in an `.xlsx`/`.csv`/`.tsv` file, or load
+   the bundled sample.
+2. **Read the analysis.** This happens immediately, before any forecasting: a
+   written statistical review of the series plus the measurements behind it.
+3. **Generate a forecast.** Every applicable method is fitted, validated on
+   rolling out-of-sample windows, ranked, and the best performer is used. The
+   horizon is adjustable, and any other method can be substituted by hand.
+
+### Reading the data
+
+Periods run across the columns and each row is one series, as specified. The
+layout is *detected* rather than assumed, so the file does not have to look the
+same every time:
+
+- title/blank rows above the header are skipped, and the header row is found by
+  scoring each candidate row on how well its cells read as time periods;
+- leading text columns are treated as series labels, however many there are;
+- both orientations are tried, keeping whichever yields the longer time axis, so
+  a transposed sheet still works — and the layout can be overridden by hand on
+  the **Data** tab;
+- columns running newest-to-oldest are flipped back into chronological order;
+- period labels are understood in many forms — `2020-03`, `Q3 2021`, `2021Q3`,
+  `Jan-20`, `March 2020`, `2019`, `2020-W05`, `15/03/2024`, bare month names,
+  plain period numbers — and dates read from workbook cells are relabelled to
+  the detected frequency (`Q1 2019`, not `2019-01-01`);
+- numbers are coerced tolerantly: `1,234.56` and `1.234,56` both parse, as do
+  `$1,000`, `(1,200)` for negatives, `12%`, and spaced grouping;
+- the seasonal frequency is inferred from the spacing of the dates, and can be
+  overridden;
+- gaps are interpolated, leading/trailing blanks trimmed, and both are reported.
+
+### The analysis
+
+A written review — trend, seasonality, persistence, variability, anomalies,
+regime changes, forecastability — with every claim backed by a stated test
+statistic, plus:
+
+| | |
+|---|---|
+| **Descriptive** | mean, median, SD, CV, quartiles, IQR, skewness, excess kurtosis, range, CAGR, period-on-period growth and its volatility |
+| **Trend** | OLS slope with its t-test, Mann–Kendall, Theil–Sen slope, STL trend strength |
+| **Seasonality** | STL decomposition and seasonal strength, classical seasonal indices (additive or multiplicative), ACF at the seasonal lag |
+| **Dynamics** | ACF and PACF with significance bands, Ljung–Box |
+| **Stationarity** | Augmented Dickey–Fuller, KPSS, required regular and seasonal differences |
+| **Distribution** | Jarque–Bera, Breusch–Pagan-style variance-trend test |
+| **Anomalies** | robust MAD outlier screen on the STL remainder, supremum-Chow structural-break scan, maximum drawdown |
+| **Demand pattern** | Syntetos–Boylan classification (smooth / intermittent / erratic / lumpy) via ADI and CV² |
+| **Transformation** | Guerrero's method for a variance-stabilising Box–Cox λ |
+
+### The methods
+
+| Family | Methods |
+|---|---|
+| Benchmarks | mean, naïve, seasonal naïve, drift, moving average |
+| Exponential smoothing | full ETS innovations state-space family (additive and multiplicative error, none/additive/damped trend, none/additive/multiplicative season), specification chosen by AICc; SES, Holt, damped trend and Holt–Winters are also listed by name |
+| ARIMA | ARIMA/SARIMA estimated by conditional sum of squares with stationarity and invertibility enforced through the Jones transform; orders found by Hyndman–Khandakar stepwise search after unit-root and seasonal-strength tests fix *d* and *D* |
+| Theta | classic Theta with seasonal adjustment |
+| Regression | linear and quadratic trend with seasonal dummies; dynamic harmonic (Fourier) regression with the number of harmonics chosen by AICc |
+| Decomposition | STL + ETS, STL + ARIMA |
+| Intermittent demand | Croston, Syntetos–Boylan approximation, TSB |
+| Combination | equal-weight mean of the three strongest methods |
+
+### How the winner is chosen
+
+By **rolling-origin cross-validation**, not by in-sample fit. Each method is
+re-fitted from scratch on a series of expanding training windows and asked to
+forecast periods it has never seen. Ranking is by **MASE** — mean absolute error
+divided by that of a naïve forecast on the same window, so *below 1 beats naïve*.
+RMSSE, sMAPE, MAPE, AICc and BIC are all reported alongside.
+
+Where a simpler method lands within 1.5% of the leader, the simpler one is
+preferred: a difference that small is noise. When the history is too short for
+cross-validation, ranking falls back to AICc and the page says so.
+
+**Prediction intervals** come from simulation for exponential smoothing
+(bootstrapping the fitted innovations), from ψ-weights for ARIMA, from the
+regression prediction variance for the regression models, and from a
+within/between-model variance split for the combination. Under a Box–Cox
+transform, interval bounds map back exactly and the point forecast carries a
+bias correction so it remains a mean rather than a median.
+
+**Residual diagnostics** then check whether the chosen model actually worked:
+Ljung–Box, bias, normality and variance stability, each with a plain-language
+verdict, plus residual plots, a histogram against a normal curve, and a Q–Q plot.
+
+Everything — the forecast, the leaderboard, the analysis and the cleaned series —
+exports to CSV.
+
+---
+
+## Development
+
+```
+node test/run-tests.js   # 184 checks over the numerical core
+node build.js            # rebuild dist/forecast-studio.html from src/
+```
+
+`src/index.html` loads the modules separately for development; `build.js` inlines
+them into the single distributable file. Both behave identically.
+
+```
+src/js/00-core.js      numerics: distributions, linear algebra, optimiser
+src/js/10-xlsx.js      DEFLATE, ZIP and SpreadsheetML reader
+src/js/20-data.js      parsing, layout detection, period/frequency inference
+src/js/30-stats.js     tests, loess, STL, outliers, demand classification
+src/js/40-models.js    every forecasting method
+src/js/50-select.js    metrics, cross-validation, ranking, combination
+src/js/60-insights.js  the written analysis and residual verdicts
+src/js/70-charts.js    SVG chart engine
+src/js/80-app.js       application shell
+```
+
+The test suite checks distribution functions against closed-form values,
+round-trips DEFLATE against zlib, recovers known AR and seasonal parameters from
+simulated data, and verifies end-to-end forecast accuracy against synthetic
+ground truth. Several behaviours are calibrated by Monte Carlo rather than
+asserted by eye — the outlier screen's false-positive rate and detection power,
+the STL remainder's shape, and the differencing rule's behaviour on integrated
+versus stationary processes.
+
+## Notes and limits
+
+- ARIMA is estimated by conditional sum of squares rather than exact maximum
+  likelihood. This is the standard fast path and is accurate for series of the
+  length this tool targets, but coefficients can differ slightly from an exact-ML
+  implementation on very short or near-non-invertible series.
+- For speed, the ETS specification and the ARIMA orders are selected once on the
+  full sample; only the coefficients are re-estimated inside each validation
+  window. This is common practice and keeps the comparison tractable in a
+  browser, but it makes those two entries mildly optimistic relative to the
+  methods with no selection step.
+- Multiplicative trend ETS forms are excluded, as in most implementations — they
+  are rarely selected and extrapolate unstably.
+- Prediction intervals assume the pattern in the history continues. They cannot
+  price in a structural change that has not happened yet; where a structural
+  break *is* detected in the history, the analysis says so and suggests
+  re-running on the post-break periods.

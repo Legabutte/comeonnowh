@@ -823,7 +823,8 @@
     // why this model
     h += '<div class="card"><div class="card-head"><div class="card-head-text">' +
       '<div class="card-title">' + esc(r.model.name) + '</div>' +
-      '<div class="card-sub">' + esc(r.model.describeParams ? r.model.describeParams() : r.model.family) + '</div>' +
+      '<div class="card-sub">' + esc(r.model.describeParams ? r.model.describeParams() : r.model.family) +
+      (r.note ? ' · ' + esc(r.note) : '') + '</div>' +
       '</div><div class="card-actions">' +
       (state.activeModelId === 'auto' ? '<span class="badge badge--good"><span class="badge-dot"></span>Automatically selected</span>'
         : '<span class="badge badge--info"><span class="badge-dot"></span>Manual override</span>') +
@@ -1035,7 +1036,9 @@
       const isWin = r === run.winner;
       h += '<tr class="' + (isWin ? 'is-winner' : '') + '" data-model-row="' + esc(r.id) + '" style="cursor:pointer">' +
         '<td class="num muted">' + (i + 1) + '</td>' +
-        '<td class="wrap">' + esc(r.model.name) + (isWin ? ' <span class="badge badge--good" style="margin-left:6px">selected</span>' : '') + '</td>' +
+        '<td class="wrap">' + esc(r.model.name) +
+          (isWin ? ' <span class="badge badge--good" style="margin-left:6px">selected</span>' : '') +
+          (r.note ? ' <span class="badge badge--neutral" style="margin-left:6px">' + esc(r.note) + '</span>' : '') + '</td>' +
         '<td class="muted">' + esc(r.group) + '</td>' +
         (run.usedCV
           ? '<td class="num">' + (r.cv ? r.cv.mase.toFixed(3) : '—') + '</td>' +
