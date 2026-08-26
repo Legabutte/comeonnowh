@@ -1,0 +1,562 @@
+/* ============================================================================
+ * Forecast Studio — Evaluation and model selection
+ * Scale-free accuracy metrics, rolling-origin cross-validation, the candidate
+ * model registry and the pipeline that ranks every method and picks a winner.
+ * ==========================================================================*/
+(function (global) {
+  'use strict';
+
+  const N = global.NUM;
+  const ST = global.STATS;
+  const MD = global.MODELS;
+  const SEL = {};
+
+  /* --------------------------------------------------------------- metrics */
+
+  /**
+   * Denominator for the scaled errors (MASE / RMSSE): the mean absolute error
+   * of the in-sample one-step seasonal naïve forecast.
+   */
+  SEL.scaleFactor = function (train, m) {
+    const lag = m >= 2 && train.length > m + 1 ? m : 1;
+    const diffs = [];
+    for (let i = lag; i < train.length; i++) diffs.push(Math.abs(train[i] - train[i - lag]));
+    const mae = diffs.length ? N.mean(diffs) : 0;
+    if (mae > 1e-12) return { value: mae, lag: lag };
+    // Degenerate (perfectly flat) history — fall back to the level scale.
+    const sd = N.sd(train);
+    return { value: sd > 1e-12 ? sd : 1, lag: lag, degenerate: true };
+  };
+
+  /** Accuracy of a set of point forecasts against realised values. */
+  SEL.errorMetrics = function (actual, pred, scale) {
+    const e = [], ape = [], sape = [];
+    for (let i = 0; i < actual.length; i++) {
+      const a = actual[i], p = pred[i];
+      if (!isFinite(a) || !isFinite(p)) continue;
+      e.push(a - p);
+      if (a !== 0) ape.push(Math.abs((a - p) / a));
+      const den = (Math.abs(a) + Math.abs(p)) / 2;
+      if (den > 0) sape.push(Math.abs(a - p) / den);
+    }
+    if (!e.length) return null;
+    const abs = e.map(Math.abs);
+    const sq = e.map((v) => v * v);
+    return {
+      n: e.length,
+      me: N.mean(e),
+      mae: N.mean(abs),
+      rmse: Math.sqrt(N.mean(sq)),
+      mape: ape.length ? 100 * N.mean(ape) : null,
+      smape: sape.length ? 100 * N.mean(sape) : null,
+      mase: scale ? N.mean(abs) / scale : null,
+      rmsse: scale ? Math.sqrt(N.mean(sq)) / scale : null
+    };
+  };
+
+  /** Share of realised values that fell inside the stated interval. */
+  SEL.coverage = function (actual, lower, upper) {
+    let hit = 0, n = 0;
+    for (let i = 0; i < actual.length; i++) {
+      if (!isFinite(actual[i]) || !isFinite(lower[i]) || !isFinite(upper[i])) continue;
+      n++;
+      if (actual[i] >= lower[i] && actual[i] <= upper[i]) hit++;
+    }
+    return n ? hit / n : null;
+  };
+
+  /* ---------------------------------------------------------------- registry */
+
+  /**
+   * Build the list of candidate methods appropriate for this series.
+   * Each entry can refit itself on an arbitrary training window, which is what
+   * makes honest rolling-origin cross-validation possible.
+   */
+  SEL.buildRegistry = function (y, m, context) {
+    const n = y.length;
+    const list = [];
+    const positive = N.min(y) > 0;
+    const seasonal = m >= 2 && n >= 2 * m + 4;
+
+    const add = (id, group, make) => list.push({ id: id, group: group, make: make });
+
+    /* -- benchmarks ---------------------------------------------------- */
+    add('naive', 'Benchmark', (ty, tm) => MD.fitNaive(ty));
+    add('drift', 'Benchmark', (ty) => MD.fitDrift(ty));
+    add('mean', 'Benchmark', (ty) => MD.fitMean(ty));
+    add('ma', 'Benchmark', (ty, tm) => MD.fitMovingAverage(ty, Math.max(2, Math.min(12, Math.round(n / 6)))));
+    if (m >= 2) add('snaive', 'Benchmark', (ty, tm) => MD.fitSeasonalNaive(ty, tm));
+
+    /* -- named exponential smoothing variants -------------------------- */
+    const etsNamed = [
+      ['ses', { error: 'A', trend: 'N', damped: false, season: 'N' }, 'Simple exponential smoothing'],
+      ['holt', { error: 'A', trend: 'A', damped: false, season: 'N' }, "Holt's linear trend"],
+      ['holt_damped', { error: 'A', trend: 'A', damped: true, season: 'N' }, 'Damped trend']
+    ];
+    if (seasonal) {
+      etsNamed.push(['hw_add', { error: 'A', trend: 'A', damped: false, season: 'A' }, 'Holt–Winters additive']);
+      etsNamed.push(['hw_add_damped', { error: 'A', trend: 'A', damped: true, season: 'A' }, 'Holt–Winters additive damped']);
+      if (positive) {
+        etsNamed.push(['hw_mult', { error: 'M', trend: 'A', damped: false, season: 'M' }, 'Holt–Winters multiplicative']);
+        etsNamed.push(['hw_mult_damped', { error: 'M', trend: 'A', damped: true, season: 'M' }, 'Holt–Winters multiplicative damped']);
+      }
+    }
+    etsNamed.forEach(function (spec) {
+      add(spec[0], 'Exponential smoothing', function (ty, tm) {
+        const f = MD.fitETSModel(ty, tm, spec[1]);
+        if (f) f.name = spec[2] + ' — ' + f.spec;
+        return f;
+      });
+    });
+
+    /* -- automatic ETS: the specification is chosen once, by AICc ------- */
+    if (context && context.etsSpec) {
+      const spec = context.etsSpec;
+      add('ets_auto', 'Exponential smoothing', function (ty, tm) {
+        const f = MD.fitETSModel(ty, tm, spec);
+        if (f) f.name = 'ETS (automatic) — ' + f.spec;
+        return f;
+      });
+    }
+
+    /* -- ARIMA: orders chosen once, coefficients refit per window ------- */
+    if (context && context.arimaOrder) {
+      const o = context.arimaOrder;
+      add('arima_auto', 'ARIMA', function (ty, tm) {
+        const f = MD.fitArima(ty, tm, o);
+        if (f) f.name = 'ARIMA (automatic) — ' + f.spec;
+        return f;
+      });
+    }
+
+    /* -- Theta --------------------------------------------------------- */
+    add('theta', 'Theta', (ty, tm) => MD.fitTheta(ty, tm));
+
+    /* -- regression ---------------------------------------------------- */
+    add('tslm', 'Regression', (ty, tm) => MD.fitTSLM(ty, tm, { quadratic: false }));
+    if (n >= 20) add('tslm_quad', 'Regression', (ty, tm) => MD.fitTSLM(ty, tm, { quadratic: true }));
+    if (seasonal && m >= 4) add('fourier', 'Regression', (ty, tm) => MD.fitHarmonic(ty, tm));
+
+    /* -- STL hybrids --------------------------------------------------- */
+    if (seasonal) {
+      add('stl_ets', 'Decomposition', (ty, tm) => MD.fitSTLHybrid(ty, tm, 'ets'));
+      add('stl_arima', 'Decomposition', (ty, tm) => MD.fitSTLHybrid(ty, tm, 'arima'));
+    }
+
+    /* -- intermittent demand ------------------------------------------- */
+    const pattern = ST.demandPattern(y);
+    if (pattern.intermittent) {
+      add('croston', 'Intermittent', (ty) => MD.fitCroston(ty, 'croston'));
+      add('sba', 'Intermittent', (ty) => MD.fitCroston(ty, 'sba'));
+      add('tsb', 'Intermittent', (ty) => MD.fitCroston(ty, 'tsb'));
+    }
+
+    return list;
+  };
+
+  /* ---------------------------------------------------- cross-validation */
+
+  /**
+   * Plan the rolling-origin evaluation: a set of expanding training windows
+   * with a fixed evaluation horizon.
+   */
+  SEL.cvPlan = function (n, m, requestedH, opts) {
+    opts = opts || {};
+    const maxH = Math.max(1, Math.min(requestedH, Math.floor(n / 3), m >= 2 ? 2 * m : 12));
+    // Minimum training length that still allows seasonal models to be estimated.
+    let minTrain = Math.max(8, m >= 2 ? 2 * m + 3 : 6, Math.ceil(n * 0.45));
+    minTrain = Math.min(minTrain, n - 1);
+    const available = n - minTrain;
+    if (available < 1) return { folds: [], h: maxH, feasible: false, reason: 'series too short' };
+    const targetFolds = Math.max(1, Math.min(opts.maxFolds || 10, available));
+    const step = Math.max(1, Math.floor(available / targetFolds));
+    const folds = [];
+    for (let origin = minTrain; origin < n; origin += step) {
+      const h = Math.min(maxH, n - origin);
+      if (h < 1) break;
+      folds.push({ origin: origin, h: h });
+      if (folds.length >= targetFolds) break;
+    }
+    // Always evaluate the most recent origin too.
+    const lastOrigin = n - 1;
+    if (folds.length && folds[folds.length - 1].origin !== lastOrigin && lastOrigin >= minTrain) {
+      folds.push({ origin: lastOrigin, h: 1 });
+    }
+    return { folds: folds, h: maxH, minTrain: minTrain, feasible: folds.length >= 2 };
+  };
+
+  /** Run one model entry across every fold and score it. */
+  SEL.crossValidate = function (entry, y, m, plan) {
+    const perFold = [];
+    const actualAll = [], predAll = [];
+    const byHorizon = {};
+    let failures = 0;
+
+    plan.folds.forEach(function (fold) {
+      const train = y.slice(0, fold.origin);
+      const actual = y.slice(fold.origin, fold.origin + fold.h);
+      let fit = null;
+      try { fit = entry.make(train, m); } catch (e) { fit = null; }
+      if (!fit) { failures++; perFold.push(null); return; }
+      let fc = null;
+      try { fc = fit.forecast(fold.h); } catch (e) { fc = null; }
+      if (!fc || !fc.mean || fc.mean.some((v) => !isFinite(v))) { failures++; perFold.push(null); return; }
+      const scale = SEL.scaleFactor(train, m);
+      perFold.push({ origin: fold.origin, pred: fc.mean, actual: actual, scale: scale.value });
+      for (let i = 0; i < actual.length; i++) {
+        actualAll.push(actual[i]);
+        predAll.push(fc.mean[i]);
+        const key = i + 1;
+        (byHorizon[key] = byHorizon[key] || { a: [], p: [], s: [] });
+        byHorizon[key].a.push(actual[i]);
+        byHorizon[key].p.push(fc.mean[i]);
+        byHorizon[key].s.push(scale.value);
+      }
+    });
+
+    const usable = perFold.filter(Boolean);
+    if (usable.length < Math.max(1, Math.ceil(plan.folds.length * 0.5))) {
+      return { ok: false, failures: failures, folds: perFold };
+    }
+
+    // Scaled errors are pooled fold-by-fold so each window uses its own scale.
+    const scaledAbs = [], scaledSq = [];
+    usable.forEach(function (f) {
+      for (let i = 0; i < f.actual.length; i++) {
+        const e = f.actual[i] - f.pred[i];
+        scaledAbs.push(Math.abs(e) / f.scale);
+        scaledSq.push((e * e) / (f.scale * f.scale));
+      }
+    });
+    const raw = SEL.errorMetrics(actualAll, predAll, null);
+    const horizonProfile = Object.keys(byHorizon).map(function (k) {
+      const b = byHorizon[k];
+      const errs = b.a.map((a, i) => Math.abs(a - b.p[i]) / b.s[i]);
+      return { h: +k, mase: N.mean(errs), n: errs.length };
+    }).sort((a, b) => a.h - b.h);
+
+    return {
+      ok: true,
+      folds: perFold,
+      nFolds: usable.length,
+      failures: failures,
+      mase: N.mean(scaledAbs),
+      rmsse: Math.sqrt(N.mean(scaledSq)),
+      mae: raw ? raw.mae : null,
+      rmse: raw ? raw.rmse : null,
+      mape: raw ? raw.mape : null,
+      smape: raw ? raw.smape : null,
+      me: raw ? raw.me : null,
+      nPoints: scaledAbs.length,
+      horizonProfile: horizonProfile
+    };
+  };
+
+  /* ------------------------------------------------------ prediction bands */
+
+  const Z = { 50: 0.674490, 80: 1.281552, 90: 1.644854, 95: 1.959964, 99: 2.575829 };
+
+  /**
+   * Convert a model's forecast output into point forecasts plus interval
+   * bands, from either analytic standard errors or simulated paths.
+   */
+  SEL.buildIntervals = function (fc, levels, floorAtZero) {
+    levels = levels || [80, 95];
+    const out = { mean: fc.mean.slice(), levels: {} };
+    levels.forEach(function (lv) {
+      const lower = [], upper = [];
+      for (let i = 0; i < fc.mean.length; i++) {
+        if (fc.paths && fc.paths.length >= 50) {
+          const col = fc.paths.map((p) => p[i]).filter(isFinite).sort((a, b) => a - b);
+          const lo = N.quantile(col, (1 - lv / 100) / 2);
+          const hi = N.quantile(col, 1 - (1 - lv / 100) / 2);
+          lower.push(lo); upper.push(hi);
+        } else {
+          const z = Z[lv] || 1.96;
+          const sd = fc.sd ? fc.sd[i] : 0;
+          lower.push(fc.mean[i] - z * sd);
+          upper.push(fc.mean[i] + z * sd);
+        }
+      }
+      out.levels[lv] = {
+        lower: floorAtZero ? lower.map((v) => Math.max(0, v)) : lower,
+        upper: upper
+      };
+    });
+    if (floorAtZero) out.mean = out.mean.map((v) => Math.max(0, v));
+    return out;
+  };
+
+  /* ------------------------------------------------------------- pipeline */
+
+  const yieldToUI = () => new Promise((r) => setTimeout(r, 0));
+
+  /**
+   * Fit, cross-validate and rank every candidate method.
+   *
+   * @param {Array<number>} yRaw   the observed series
+   * @param {number} m             seasonal period
+   * @param {Object} opts          { horizon, levels, transform, allowNegative, progress }
+   */
+  SEL.run = async function (yRaw, m, opts) {
+    opts = opts || {};
+    const horizon = Math.max(1, opts.horizon || 12);
+    const levels = opts.levels || [80, 95];
+    const progress = opts.progress || function () {};
+    const n = yRaw.length;
+
+    /* --- optional variance-stabilising transform --------------------- */
+    let lambda = null;
+    let y = yRaw.slice();
+    if (opts.transform === 'log' && N.min(yRaw) > 0) lambda = 0;
+    else if (opts.transform === 'auto') {
+      const g = N.min(yRaw) > 0 ? ST.guerrero(yRaw, m) : null;
+      // Only transform when it makes a material difference.
+      if (g && (g.lambda < 0.75 || g.lambda > 1.25)) lambda = g.lambda;
+    } else if (opts.transform != null && opts.transform !== 'none' && isFinite(+opts.transform)) {
+      lambda = +opts.transform;
+    }
+    if (lambda !== null && N.min(yRaw) > 0) y = ST.boxCox(yRaw, lambda);
+    else lambda = null;
+
+    const floorAtZero = opts.allowNegative === false ||
+      (opts.allowNegative == null && N.min(yRaw) >= 0);
+
+    /* --- one-off automatic specification searches --------------------- */
+    progress({ stage: 'search', message: 'Selecting an ETS specification by AICc…', pct: 0.05 });
+    await yieldToUI();
+
+    let etsSpec = null, etsBestFull = null;
+    const cands = MD.etsCandidates(y, m, N.min(y) > 0);
+    for (let i = 0; i < cands.length; i++) {
+      const f = MD.fitETSModel(y, m, cands[i]);
+      if (f && isFinite(f.aicc) && (!etsBestFull || f.aicc < etsBestFull.aicc)) { etsBestFull = f; etsSpec = cands[i]; }
+      if (i % 4 === 0) {
+        progress({ stage: 'search', message: 'Evaluating ' + (i + 1) + '/' + cands.length + ' exponential smoothing forms…', pct: 0.05 + 0.15 * (i / cands.length) });
+        await yieldToUI();
+      }
+    }
+
+    progress({ stage: 'search', message: 'Searching ARIMA orders (Hyndman–Khandakar)…', pct: 0.22 });
+    await yieldToUI();
+    let arimaBestFull = null, arimaOrder = null;
+    try {
+      arimaBestFull = MD.autoArima(y, m, {});
+      if (arimaBestFull) arimaOrder = arimaBestFull.order;
+    } catch (e) { arimaBestFull = null; }
+
+    /* --- registry and CV plan ---------------------------------------- */
+    const registry = SEL.buildRegistry(y, m, { etsSpec: etsSpec, arimaOrder: arimaOrder });
+    const plan = SEL.cvPlan(n, m, horizon, { maxFolds: opts.maxFolds });
+
+    /* --- evaluate every candidate ------------------------------------ */
+    const results = [];
+    for (let i = 0; i < registry.length; i++) {
+      const entry = registry[i];
+      progress({
+        stage: 'evaluate',
+        message: 'Fitting and validating ' + (i + 1) + ' of ' + registry.length + ' methods…',
+        pct: 0.25 + 0.6 * (i / registry.length)
+      });
+      await yieldToUI();
+
+      let full = null;
+      try { full = entry.make(y, m); } catch (e) { full = null; }
+      if (!full) continue;
+
+      let cv = null;
+      if (plan.feasible) {
+        try { cv = SEL.crossValidate(entry, y, m, plan); } catch (e) { cv = null; }
+      }
+      const scale = SEL.scaleFactor(y, m);
+      const inSample = SEL.errorMetrics(
+        y.slice(1), full.fitted.slice(1), scale.value
+      );
+      results.push({
+        id: entry.id, group: entry.group, model: full, cv: cv && cv.ok ? cv : null,
+        inSample: inSample,
+        aicc: full.aicc, aic: full.aic, bic: full.bic, k: full.k
+      });
+    }
+
+    if (!results.length) throw new Error('No forecasting method could be fitted to this series.');
+
+    /* --- ensemble of the strongest methods ---------------------------- */
+    const scored = results.filter((r) => r.cv && isFinite(r.cv.mase));
+    scored.sort((a, b) => a.cv.mase - b.cv.mase);
+    let ensemble = null;
+    if (scored.length >= 3 && plan.feasible) {
+      const top = scored.slice(0, 3);
+      // Average the fold-level predictions so the combination is scored honestly.
+      const scaledAbs = [], scaledSq = [], actualAll = [], predAll = [];
+      let usable = 0;
+      plan.folds.forEach(function (fold, fi) {
+        const preds = top.map((t) => (t.cv.folds[fi] ? t.cv.folds[fi].pred : null));
+        if (preds.some((p) => !p)) return;
+        usable++;
+        const scale = top[0].cv.folds[fi].scale;
+        const actual = top[0].cv.folds[fi].actual;
+        for (let i = 0; i < actual.length; i++) {
+          const p = N.mean(preds.map((pr) => pr[i]));
+          const e = actual[i] - p;
+          scaledAbs.push(Math.abs(e) / scale);
+          scaledSq.push((e * e) / (scale * scale));
+          actualAll.push(actual[i]); predAll.push(p);
+        }
+      });
+      if (usable >= 2 && scaledAbs.length) {
+        const raw = SEL.errorMetrics(actualAll, predAll, null);
+        const members = top.map((t) => t.model);
+        const combinedName = 'Combination of ' + top.length + ' best methods';
+        ensemble = {
+          id: 'ensemble', group: 'Combination',
+          members: top.map((t) => t.id),
+          model: {
+            name: combinedName, family: 'Combination', spec: 'Mean combination',
+            fitted: y.map(function (_, i) { return N.mean(members.map((mm) => mm.fitted[i])); }),
+            resid: y.map(function (v, i) { return v - N.mean(members.map((mm) => mm.fitted[i])); }),
+            k: N.mean(members.map((mm) => mm.k)),
+            aicc: NaN, aic: NaN, bic: NaN, loglik: NaN,
+            sigma2: N.mean(members.map((mm) => mm.sigma2)),
+            describeParams: function () { return 'equal-weight mean of: ' + members.map((mm) => mm.spec).join(', '); },
+            forecast: function (h, wantPaths) {
+              const fcs = members.map((mm) => mm.forecast(h, wantPaths));
+              const mean = [], sd = [];
+              for (let i = 0; i < h; i++) {
+                mean.push(N.mean(fcs.map((f) => f.mean[i])));
+                // Variance of the combination, ignoring cross-model covariance
+                // beyond the shared component — the usual conservative choice.
+                const sds = fcs.map((f) => (f.sd ? f.sd[i] : null)).filter((v) => v != null);
+                const disp = N.sd(fcs.map((f) => f.mean[i])) || 0;
+                sd.push(sds.length ? Math.sqrt(N.mean(sds.map((s) => s * s)) * 0.85 + disp * disp) : disp);
+              }
+              return { mean: mean, sd: sd };
+            }
+          },
+          cv: {
+            ok: true, nFolds: usable, failures: 0,
+            mase: N.mean(scaledAbs), rmsse: Math.sqrt(N.mean(scaledSq)),
+            mae: raw.mae, rmse: raw.rmse, mape: raw.mape, smape: raw.smape, me: raw.me,
+            nPoints: scaledAbs.length, horizonProfile: [], folds: []
+          },
+          inSample: null,
+          aicc: NaN, aic: NaN, bic: NaN
+        };
+        ensemble.inSample = SEL.errorMetrics(y.slice(1), ensemble.model.fitted.slice(1), SEL.scaleFactor(y, m).value);
+        results.push(ensemble);
+      }
+    }
+
+    /* --- ranking ------------------------------------------------------ */
+    progress({ stage: 'rank', message: 'Ranking methods and selecting a winner…', pct: 0.9 });
+    await yieldToUI();
+
+    const usedCV = plan.feasible && results.some((r) => r.cv);
+    const rank = results.slice().sort(function (a, b) {
+      if (usedCV) {
+        const am = a.cv ? a.cv.mase : Infinity, bm = b.cv ? b.cv.mase : Infinity;
+        if (am !== bm) return am - bm;
+      }
+      const aa = isFinite(a.aicc) ? a.aicc : Infinity, ba = isFinite(b.aicc) ? b.aicc : Infinity;
+      if (aa !== ba) return aa - ba;
+      return (a.inSample ? a.inSample.rmse : Infinity) - (b.inSample ? b.inSample.rmse : Infinity);
+    });
+
+    /* Parsimony rule: when a simpler method is within a whisker of the leader,
+       prefer the simpler one — small CV differences are mostly noise. */
+    const COMPLEXITY = {
+      naive: 0, snaive: 0, mean: 0, drift: 1, ma: 1,
+      ses: 2, holt: 3, holt_damped: 4, theta: 3, tslm: 3, tslm_quad: 4,
+      croston: 3, sba: 3, tsb: 4,
+      hw_add: 5, hw_add_damped: 6, hw_mult: 6, hw_mult_damped: 7,
+      fourier: 5, ets_auto: 6, arima_auto: 7, stl_ets: 7, stl_arima: 8, ensemble: 9
+    };
+    let winner = rank[0];
+    if (usedCV && winner.cv) {
+      const tol = winner.cv.mase * 1.015 + 1e-12;
+      rank.slice(0, 6).forEach(function (r) {
+        if (!r.cv || r.cv.mase > tol) return;
+        if ((COMPLEXITY[r.id] != null ? COMPLEXITY[r.id] : 5) < (COMPLEXITY[winner.id] != null ? COMPLEXITY[winner.id] : 5)) {
+          winner = r;
+        }
+      });
+    }
+
+    /* --- final forecast from the winner ------------------------------- */
+    const rawFc = winner.model.forecast(horizon, true);
+    let bands = SEL.buildIntervals(rawFc, levels, lambda === null && floorAtZero);
+
+    // Undo the transform on the original scale (quantiles map through exactly).
+    let fittedOriginal = winner.model.fitted.slice();
+    if (lambda !== null) {
+      const backMean = ST.invBoxCox(bands.mean, lambda);
+      // Bias adjustment so the point forecast stays a mean, not a median.
+      const s2 = winner.model.sigma2;
+      const adjusted = backMean.map(function (v, i) {
+        if (lambda === 0) return v * (1 + s2 / 2);
+        return v * (1 + (s2 * (1 - lambda)) / (2 * Math.pow(Math.max(v, 1e-9), 2 * lambda)));
+      });
+      const newLevels = {};
+      Object.keys(bands.levels).forEach(function (lv) {
+        newLevels[lv] = {
+          lower: ST.invBoxCox(bands.levels[lv].lower, lambda),
+          upper: ST.invBoxCox(bands.levels[lv].upper, lambda)
+        };
+      });
+      bands = { mean: adjusted.map((v) => (floorAtZero ? Math.max(0, v) : v)), levels: newLevels };
+      fittedOriginal = ST.invBoxCox(fittedOriginal, lambda);
+    }
+
+    const residOriginal = yRaw.map((v, i) => v - fittedOriginal[i]);
+
+    return {
+      y: yRaw, yModel: y, m: m, horizon: horizon, lambda: lambda,
+      levels: levels,
+      results: rank,
+      winner: winner,
+      usedCV: usedCV,
+      plan: plan,
+      forecast: {
+        mean: bands.mean,
+        levels: bands.levels
+      },
+      fitted: fittedOriginal,
+      resid: residOriginal,
+      etsSearch: { best: etsBestFull, spec: etsSpec, considered: cands.length },
+      arimaSearch: { best: arimaBestFull, order: arimaOrder, considered: arimaBestFull ? arimaBestFull.searchSize : 0 },
+      scale: SEL.scaleFactor(yRaw, m)
+    };
+  };
+
+  /** Refit the pipeline output for a different method chosen by the user. */
+  SEL.forecastWith = function (run, result, horizon, levels) {
+    const floorAtZero = N.min(run.y) >= 0;
+    const rawFc = result.model.forecast(horizon, true);
+    let bands = SEL.buildIntervals(rawFc, levels || run.levels, run.lambda === null && floorAtZero);
+    if (run.lambda !== null) {
+      const s2 = result.model.sigma2;
+      const backMean = ST.invBoxCox(bands.mean, run.lambda);
+      const adjusted = backMean.map(function (v) {
+        if (run.lambda === 0) return v * (1 + s2 / 2);
+        return v * (1 + (s2 * (1 - run.lambda)) / (2 * Math.pow(Math.max(v, 1e-9), 2 * run.lambda)));
+      });
+      const newLevels = {};
+      Object.keys(bands.levels).forEach(function (lv) {
+        newLevels[lv] = {
+          lower: ST.invBoxCox(bands.levels[lv].lower, run.lambda),
+          upper: ST.invBoxCox(bands.levels[lv].upper, run.lambda)
+        };
+      });
+      bands = { mean: adjusted.map((v) => (floorAtZero ? Math.max(0, v) : v)), levels: newLevels };
+    }
+    let fitted = result.model.fitted.slice();
+    if (run.lambda !== null) fitted = ST.invBoxCox(fitted, run.lambda);
+    return {
+      forecast: bands,
+      fitted: fitted,
+      resid: run.y.map((v, i) => v - fitted[i])
+    };
+  };
+
+  global.SELECT = SEL;
+})(typeof window !== 'undefined' ? window : globalThis);

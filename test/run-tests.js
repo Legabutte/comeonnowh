@@ -1,0 +1,562 @@
+/* Node test harness for the Forecast Studio numerical core.
+ * Run with:  node test/run-tests.js
+ */
+'use strict';
+
+require('../src/js/00-core.js');
+require('../src/js/10-xlsx.js');
+require('../src/js/20-data.js');
+require('../src/js/30-stats.js');
+require('../src/js/40-models.js');
+require('../src/js/50-select.js');
+require('../src/js/60-insights.js');
+
+const N = globalThis.NUM, ST = globalThis.STATS, MD = globalThis.MODELS,
+  SEL = globalThis.SELECT, DATA = globalThis.DATA, INS = globalThis.INSIGHTS;
+
+let pass = 0, fail = 0;
+const failures = [];
+
+function ok(cond, label, detail) {
+  if (cond) { pass++; return true; }
+  fail++; failures.push(label + (detail ? '  → ' + detail : ''));
+  return false;
+}
+function close(a, b, tol, label) {
+  const d = Math.abs(a - b);
+  return ok(d <= tol, label, 'got ' + a + ', expected ' + b + ' (±' + tol + ')');
+}
+function section(t) { console.log('\n\x1b[1m' + t + '\x1b[0m'); }
+
+/* ------------------------------------------------------------ distributions */
+section('Distributions and special functions');
+
+close(N.normCdf(0), 0.5, 1e-12, 'normCdf(0)');
+close(N.normCdf(1.959964), 0.975, 1e-6, 'normCdf(1.96)');
+close(N.normCdf(-2.326348), 0.01, 1e-6, 'normCdf(-2.3263)');
+close(N.normInv(0.975), 1.959964, 1e-6, 'normInv(0.975)');
+close(N.normInv(0.025), -1.959964, 1e-6, 'normInv(0.025)');
+close(Math.exp(N.logGamma(5)), 24, 1e-8, 'Gamma(5) = 4!');
+close(Math.exp(N.logGamma(0.5)), Math.sqrt(Math.PI), 1e-10, 'Gamma(0.5)');
+// Student-t: two-sided 5% critical value with 10 df is 2.228
+close(N.tPvalue2(2.228139, 10), 0.05, 1e-5, 't p-value at t=2.2281, df=10');
+close(N.tCdf(0, 7), 0.5, 1e-12, 'tCdf(0)');
+// chi-square: 5% upper tail with 2 df is 5.991
+close(N.chi2Sf(5.991465, 2), 0.05, 1e-6, 'chi2 upper tail at 5.9915, df=2');
+close(N.chi2Sf(3.841459, 1), 0.05, 1e-6, 'chi2 upper tail at 3.8415, df=1');
+// F: 5% critical value F(3, 10) = 3.7083
+close(N.fSf(3.708265, 3, 10), 0.05, 1e-5, 'F upper tail at 3.7083, df=(3,10)');
+
+/* --------------------------------------------------------- descriptive stats */
+section('Descriptive statistics');
+
+const dd = [2, 4, 4, 4, 5, 5, 7, 9];
+close(N.mean(dd), 5, 1e-12, 'mean');
+close(N.sd(dd, 0), 2, 1e-12, 'population sd');
+close(N.median(dd), 4.5, 1e-12, 'median');
+close(N.quantile([1, 2, 3, 4], 0.25), 1.75, 1e-12, 'quantile type-7');
+// R: skewness/kurtosis of 1..10 under the adjusted-Fisher-Pearson definition
+close(N.skewness([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), 0, 1e-12, 'skewness of a symmetric ramp');
+close(N.kurtosis([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), -1.2000, 1e-3, 'excess kurtosis of a uniform ramp');
+close(N.sum([0.1, 0.2, 0.3, 0.4, 1e16, -1e16]), 1.0, 1e-9, 'compensated summation');
+
+/* ------------------------------------------------------------ linear algebra */
+section('Linear algebra and optimisation');
+
+const sol = N.solve([[2, 1], [1, 3]], [5, 10]);
+close(sol[0], 1, 1e-10, 'solve x');
+close(sol[1], 3, 1e-10, 'solve y');
+
+// OLS against a known exact fit
+const olsX = [], olsY = [];
+for (let i = 1; i <= 20; i++) { olsX.push([1, i]); olsY.push(3 + 2 * i); }
+const olsFit = N.ols(olsX, olsY);
+close(olsFit.beta[0], 3, 1e-8, 'OLS intercept');
+close(olsFit.beta[1], 2, 1e-8, 'OLS slope');
+close(olsFit.r2, 1, 1e-10, 'OLS R² on an exact line');
+
+// Nelder-Mead on Rosenbrock
+const rosen = (v) => Math.pow(1 - v[0], 2) + 100 * Math.pow(v[1] - v[0] * v[0], 2);
+const nm = N.nelderMead(rosen, [-1.2, 1], { maxIter: 4000, tolX: 1e-10, tolF: 1e-14 });
+close(nm.x[0], 1, 1e-3, 'Nelder-Mead Rosenbrock x');
+close(nm.x[1], 1, 1e-3, 'Nelder-Mead Rosenbrock y');
+
+// Bounded optimisation respects its box
+const bd = N.optimizeBounded((v) => Math.pow(v[0] - 5, 2), [0.5], [0], [1], { maxIter: 300 });
+ok(bd.x[0] <= 1 + 1e-9 && bd.x[0] > 0.9, 'bounded optimiser stays inside the box', 'got ' + bd.x[0]);
+
+/* ------------------------------------------------------------- data parsing */
+section('Data ingestion');
+
+ok(DATA.toNumber('1,234.56') === 1234.56, 'US thousands separator');
+ok(DATA.toNumber('1.234,56') === 1234.56, 'European decimal comma');
+ok(DATA.toNumber('1 234,56') === 1234.56, 'space-grouped European number');
+ok(DATA.toNumber('(1,200)') === -1200, 'accounting negative');
+ok(DATA.toNumber('$1,000') === 1000, 'currency prefix');
+ok(DATA.toNumber('12%') === 0.12, 'percentage');
+ok(DATA.toNumber('1.234.567') === 1234567, 'European grouped thousands');
+ok(DATA.toNumber('') === null && DATA.toNumber('n/a') === null, 'missing tokens');
+ok(DATA.toNumber('-3.5') === -3.5, 'plain negative');
+ok(DATA.toNumber('2020') === 2020, 'bare year is numeric');
+
+ok(DATA.parsePeriod('2020-03').kind === 'month', 'ISO month');
+ok(DATA.parsePeriod('Q3 2021').kind === 'quarter', 'quarter label');
+ok(DATA.parsePeriod('2021Q3').kind === 'quarter', 'compact quarter label');
+ok(DATA.parsePeriod('Jan-20').kind === 'month', 'abbreviated month-year');
+ok(DATA.parsePeriod('2019').kind === 'year', 'year label');
+ok(DATA.parsePeriod('hello') === null, 'non-temporal label rejected');
+
+// A horizontally-laid-out table with a title row, label column, and messy numbers
+const csv = [
+  'Regional sales report,,,,,,',
+  'Region,Jan 2021,Feb 2021,Mar 2021,Apr 2021,May 2021,Jun 2021',
+  'North,"1,200",1300,1250,1400,1500,1450',
+  'South,900,950,1000,"1,050",1100,1150',
+  'Total,2100,2250,2250,2450,2600,2600'
+].join('\n');
+const grid = DATA.parseDelimited(csv);
+const interp = DATA.interpret(grid);
+ok(interp.detection.headerRow === 1, 'header row detected below the title', 'got ' + interp.detection.headerRow);
+ok(interp.detection.labelCols === 1, 'one label column detected', 'got ' + interp.detection.labelCols);
+ok(interp.series.length === 3, 'three series recovered', 'got ' + interp.series.length);
+ok(interp.series[0].values[0] === 1200, 'quoted thousands parsed');
+ok(interp.freq.m === 12 && interp.freq.unit === 'month', 'monthly frequency inferred', JSON.stringify(interp.freq));
+ok(interp.series[2].isTotal === true, 'total row flagged');
+
+// Reversed (newest first) columns get flipped back
+const rev = DATA.interpret(DATA.parseDelimited(
+  'Item,2024,2023,2022,2021\nA,40,30,20,10'
+));
+ok(rev.series[0].values[0] === 10 && rev.series[0].values[3] === 40, 'reversed period order corrected');
+
+// Future period generation
+const fut = DATA.futurePeriods(interp.periods, 3, interp.freq);
+ok(fut.length === 3 && fut[0].label === 'Jul 2021', 'future monthly labels', fut.map((f) => f.label).join(','));
+
+/* ------------------------------------------------------------------ XLSX */
+section('Workbook reader (DEFLATE round-trip)');
+{
+  const zlib = require('zlib');
+  const payload = Buffer.from('The quick brown fox jumps over the lazy dog. '.repeat(200), 'utf8');
+  const deflated = zlib.deflateRawSync(payload);
+  const back = Buffer.from(globalThis.XLSXReader.inflateRaw(new Uint8Array(deflated), payload.length));
+  ok(back.equals(payload), 'raw DEFLATE decompression matches zlib', 'lengths ' + back.length + ' vs ' + payload.length);
+
+  // Fixed-Huffman and stored blocks
+  const small = Buffer.from('abcabcabcabc', 'utf8');
+  const d2 = zlib.deflateRawSync(small, { level: 9 });
+  const b2 = Buffer.from(globalThis.XLSXReader.inflateRaw(new Uint8Array(d2), small.length));
+  ok(b2.equals(small), 'short DEFLATE stream round-trips');
+  const d3 = zlib.deflateRawSync(payload, { level: 0 });
+  const b3 = Buffer.from(globalThis.XLSXReader.inflateRaw(new Uint8Array(d3), payload.length));
+  ok(b3.equals(payload), 'stored (uncompressed) DEFLATE block round-trips');
+}
+
+/* ------------------------------------------------------------- time series */
+section('Time-series statistics');
+
+const rand = N.rng(42);
+function gauss() { // Box-Muller
+  let u = 0, v = 0;
+  while (u === 0) u = rand();
+  while (v === 0) v = rand();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
+// AR(1) with phi = 0.7 — ACF(1) should be near 0.7
+const ar1 = [0];
+for (let i = 1; i < 4000; i++) ar1.push(0.7 * ar1[i - 1] + gauss());
+const a1 = ST.acf(ar1, 3);
+close(a1[1], 0.7, 0.05, 'ACF(1) of an AR(1) process');
+close(a1[2], 0.49, 0.06, 'ACF(2) of an AR(1) process');
+const p1 = ST.pacf(ar1, 3);
+close(p1[0], 0.7, 0.05, 'PACF(1) of an AR(1) process');
+ok(Math.abs(p1[1]) < 0.07, 'PACF(2) of an AR(1) process is ~0', 'got ' + p1[1]);
+
+// White noise should pass Ljung-Box; a strong trend should fail it
+const wn = []; for (let i = 0; i < 600; i++) wn.push(gauss());
+ok(ST.ljungBox(wn, 10, 0).p > 0.05, 'Ljung-Box does not reject white noise');
+const trendy = []; for (let i = 0; i < 200; i++) trendy.push(i + gauss());
+ok(ST.ljungBox(trendy, 10, 0).p < 0.01, 'Ljung-Box rejects a trending series');
+
+// Unit-root tests: random walk vs stationary noise
+const rw = [0]; for (let i = 1; i < 300; i++) rw.push(rw[i - 1] + gauss());
+const adfRW = ST.adfTest(rw), adfWN = ST.adfTest(wn.slice(0, 300));
+ok(adfRW.p > 0.10 - 1e-9, 'ADF does not reject a unit root for a random walk', 'p=' + adfRW.p);
+ok(adfWN.p < 0.05, 'ADF rejects a unit root for white noise', 'p=' + adfWN.p);
+const kpssRW = ST.kpssTest(rw, 'level'), kpssWN = ST.kpssTest(wn.slice(0, 300), 'level');
+ok(kpssRW.p <= 0.05, 'KPSS rejects stationarity for a random walk', 'p=' + kpssRW.p);
+ok(kpssWN.p > 0.05, 'KPSS does not reject stationarity for white noise', 'p=' + kpssWN.p);
+ok(ST.ndiffs(rw, 2) === 1, 'ndiffs finds one difference for a random walk', 'got ' + ST.ndiffs(rw, 2));
+ok(ST.ndiffs(wn.slice(0, 300), 2) === 0, 'ndiffs finds none for white noise');
+
+// Jarque-Bera
+ok(ST.jarqueBera(wn).p > 0.05, 'Jarque-Bera accepts Gaussian noise');
+const skewed = wn.map((v) => Math.exp(v));
+ok(ST.jarqueBera(skewed).p < 0.01, 'Jarque-Bera rejects a lognormal sample');
+
+// Mann-Kendall
+ok(ST.mannKendall(trendy).p < 1e-6, 'Mann-Kendall detects a strong trend');
+ok(ST.mannKendall(wn).p > 0.05, 'Mann-Kendall finds no trend in noise');
+close(ST.mannKendall(trendy).sensSlope, 1, 0.05, "Theil-Sen slope of a unit ramp");
+
+// Structural break
+const broken = [];
+for (let i = 0; i < 120; i++) broken.push((i < 60 ? 10 : 40) + gauss());
+const brk = ST.structuralBreak(broken);
+ok(brk && Math.abs(brk.index - 60) <= 4, 'structural break located near the true change point', brk ? 'index ' + brk.index : 'none');
+ok(brk.significant, 'structural break flagged as significant');
+
+/* --------------------------------------------------------------- STL */
+section('STL decomposition');
+{
+  const m = 12, nn = 120;
+  const seas = [];
+  for (let i = 0; i < nn; i++) seas.push(50 + 0.5 * i + 10 * Math.sin(2 * Math.PI * (i % m) / m) + 0.5 * gauss());
+  const dec = ST.stl(seas, m);
+  ok(dec.seasonalStrength > 0.85, 'strong seasonality detected', 'F_S=' + dec.seasonalStrength.toFixed(3));
+  ok(dec.trendStrength > 0.9, 'strong trend detected', 'F_T=' + dec.trendStrength.toFixed(3));
+  // The recovered seasonal shape should track the truth
+  const trueSeas = [];
+  for (let i = 0; i < nn; i++) trueSeas.push(10 * Math.sin(2 * Math.PI * (i % m) / m));
+  let err = 0;
+  for (let i = 12; i < nn - 12; i++) err += Math.abs(dec.seasonal[i] - trueSeas[i]);
+  ok(err / (nn - 24) < 1.5, 'recovered seasonal component is close to the truth', 'MAE=' + (err / (nn - 24)).toFixed(3));
+  ok(Math.abs(N.sum(dec.trend.map((t, i) => t + dec.seasonal[i] + dec.remainder[i] - seas[i]))) < 1e-6,
+    'components sum back to the original series');
+
+  // Non-seasonal noise should show little seasonal strength
+  const flat = ST.stl(wn.slice(0, 120), 12);
+  ok(flat.seasonalStrength < 0.5, 'no spurious seasonality in noise', 'F_S=' + flat.seasonalStrength.toFixed(3));
+}
+
+/* ------------------------------------------------------------- Box-Cox */
+section('Transformations');
+{
+  const v = [1, 2, 3, 4, 5];
+  const t = ST.boxCox(v, 0);
+  ok(Math.abs(t[1] - Math.log(2)) < 1e-12, 'Box-Cox at lambda 0 is the log');
+  const back = ST.invBoxCox(ST.boxCox(v, 0.3), 0.3);
+  ok(back.every((x, i) => Math.abs(x - v[i]) < 1e-9), 'Box-Cox round-trips');
+}
+
+/* --------------------------------------------------------------- models */
+section('Forecasting models');
+
+function mkSeasonal(nn, m, level, slope, amp, noise) {
+  const out = [];
+  for (let i = 0; i < nn; i++) {
+    out.push(level + slope * i + amp * Math.sin(2 * Math.PI * (i % m) / m) + noise * gauss());
+  }
+  return out;
+}
+
+// Benchmarks behave as defined
+{
+  const y = [10, 12, 14, 16, 18];
+  const nv = MD.fitNaive(y);
+  ok(nv.forecast(3).mean.every((v) => v === 18), 'naive forecast is the last value');
+  const dr = MD.fitDrift(y);
+  const dm = dr.forecast(3).mean;
+  close(dm[0], 20, 1e-9, 'drift forecast step 1');
+  close(dm[2], 24, 1e-9, 'drift forecast step 3');
+  ok(dr.forecast(3).sd.every((v) => v === 0), 'a perfectly linear history gives zero-width intervals');
+  const drN = MD.fitDrift([10, 12, 13, 16, 18, 19, 23, 24]);
+  const drSd = drN.forecast(4).sd;
+  ok(drSd[3] > drSd[0] && drSd[0] > 0, 'drift intervals widen with horizon', drSd.join(','));
+  const sn = MD.fitSeasonalNaive([1, 2, 3, 4, 1, 2, 3, 4], 4);
+  ok(sn.forecast(4).mean.join(',') === '1,2,3,4', 'seasonal naive repeats the last cycle');
+}
+
+// SES on a level series recovers the level
+{
+  const level = []; for (let i = 0; i < 80; i++) level.push(25 + gauss());
+  const ses = MD.fitETSModel(level, 1, { error: 'A', trend: 'N', damped: false, season: 'N' });
+  ok(ses, 'SES fits');
+  close(ses.forecast(5).mean[0], 25, 1.2, 'SES forecast is near the true level');
+  ok(ses.forecast(5).mean.every((v) => Math.abs(v - ses.forecast(5).mean[0]) < 1e-9), 'SES forecast is flat');
+}
+
+// Holt on a clean linear trend extrapolates it
+{
+  const lin = []; for (let i = 0; i < 60; i++) lin.push(100 + 3 * i + 0.4 * gauss());
+  const holt = MD.fitETSModel(lin, 1, { error: 'A', trend: 'A', damped: false, season: 'N' });
+  ok(holt, 'Holt fits');
+  const f = holt.forecast(5).mean;
+  close(f[0], 100 + 3 * 60, 3.5, 'Holt one-step forecast follows the trend');
+  close(f[4] - f[0], 12, 1.5, 'Holt slope is about 3 per period');
+}
+
+// Holt-Winters recovers a seasonal pattern
+{
+  const m = 12;
+  const sy = mkSeasonal(96, m, 200, 1.5, 30, 3);
+  const hw = MD.fitETSModel(sy, m, { error: 'A', trend: 'A', damped: false, season: 'A' });
+  ok(hw, 'Holt-Winters additive fits');
+  const f = hw.forecast(12).mean;
+  const truth = [];
+  for (let i = 96; i < 108; i++) truth.push(200 + 1.5 * i + 30 * Math.sin(2 * Math.PI * (i % m) / m));
+  const mape = N.mean(f.map((v, i) => Math.abs(v - truth[i]) / Math.abs(truth[i]))) * 100;
+  ok(mape < 6, 'Holt-Winters forecast is within 6% of the truth', 'MAPE=' + mape.toFixed(2) + '%');
+  ok(hw.forecast(12, true).paths.length > 500, 'ETS produces simulated paths for intervals');
+}
+
+// ETS automatic selection prefers a seasonal model on seasonal data
+{
+  const m = 4;
+  const sy = mkSeasonal(60, m, 100, 0.8, 20, 2);
+  const cands = MD.etsCandidates(sy, m, true);
+  let best = null, bestSpec = null;
+  cands.forEach(function (c) {
+    const f = MD.fitETSModel(sy, m, c);
+    if (f && isFinite(f.aicc) && (!best || f.aicc < best.aicc)) { best = f; bestSpec = c; }
+  });
+  ok(best, 'automatic ETS finds a model');
+  ok(bestSpec.season !== 'N', 'automatic ETS chooses a seasonal form', best.spec);
+}
+
+// ARIMA: a known AR(1) should be identified with a low order and forecast sensibly
+{
+  const ar = [0];
+  for (let i = 1; i < 300; i++) ar.push(5 + 0.6 * (ar[i - 1] - 5) + gauss());
+  const fit = MD.fitArima(ar, 1, { p: 1, d: 0, q: 0, P: 0, D: 0, Q: 0, constant: true });
+  ok(fit, 'ARIMA(1,0,0) fits');
+  close(fit.coef.phi[0], 0.6, 0.12, 'AR(1) coefficient recovered');
+  close(fit.mu, 5, 0.5, 'ARIMA mean recovered');
+  const f = fit.forecast(10);
+  ok(f.mean.every(isFinite), 'ARIMA forecasts are finite');
+  // An AR(1) forecast decays geometrically towards its own estimated mean.
+  let monotone = true;
+  for (let i = 1; i < 10; i++) {
+    if (Math.abs(f.mean[i] - fit.mu) > Math.abs(f.mean[i - 1] - fit.mu) + 1e-9) monotone = false;
+  }
+  ok(monotone, 'AR(1) forecast reverts monotonically towards its estimated mean',
+    f.mean.map((v) => v.toFixed(2)).join(' '));
+  ok(Math.abs(f.mean[9] - fit.mu) < 0.25 * Math.abs(f.mean[0] - fit.mu) + 1e-9,
+    'AR(1) forecast has largely converged by h=10');
+  ok(f.sd[9] > f.sd[0], 'ARIMA intervals widen with horizon');
+
+  // Residuals of a correctly specified model should look like white noise
+  const lb = ST.ljungBox(fit.resid.slice(5), 10, 1);
+  ok(lb.p > 0.01, 'ARIMA residuals pass Ljung-Box', 'p=' + lb.p.toFixed(3));
+}
+
+// ARIMA with differencing reproduces a random-walk-with-drift forecast
+{
+  const wd = [0];
+  for (let i = 1; i < 200; i++) wd.push(wd[i - 1] + 2 + gauss());
+  const fit = MD.fitArima(wd, 1, { p: 0, d: 1, q: 0, P: 0, D: 0, Q: 0, constant: true });
+  ok(fit, 'ARIMA(0,1,0) with drift fits');
+  const f = fit.forecast(5);
+  close(f.mean[0] - wd[199], 2, 0.4, 'drift of about 2 per period');
+  close(f.mean[4] - f.mean[0], 8, 1.0, 'drift compounds over the horizon');
+}
+
+// Seasonal ARIMA runs end to end
+{
+  const m = 12;
+  const sy = mkSeasonal(120, m, 500, 2, 60, 8);
+  const fit = MD.fitArima(sy, m, { p: 1, d: 0, q: 0, P: 1, D: 1, Q: 0, constant: false });
+  ok(fit, 'seasonal ARIMA fits');
+  if (fit) {
+    const f = fit.forecast(12);
+    ok(f.mean.every(isFinite), 'seasonal ARIMA forecasts are finite');
+    const truth = [];
+    for (let i = 120; i < 132; i++) truth.push(500 + 2 * i + 60 * Math.sin(2 * Math.PI * (i % m) / m));
+    const mape = N.mean(f.mean.map((v, i) => Math.abs(v - truth[i]) / Math.abs(truth[i]))) * 100;
+    ok(mape < 8, 'seasonal ARIMA forecast within 8% of the truth', 'MAPE=' + mape.toFixed(2) + '%');
+  }
+}
+
+// auto.arima end to end
+{
+  const ar = [0];
+  for (let i = 1; i < 200; i++) ar.push(10 + 0.55 * (ar[i - 1] - 10) + gauss());
+  const auto = MD.autoArima(ar, 1, {});
+  ok(auto, 'auto ARIMA returns a model');
+  ok(auto.order.d === 0, 'auto ARIMA leaves a stationary series undifferenced', 'd=' + auto.order.d);
+  ok(auto.order.p + auto.order.q <= 4, 'auto ARIMA keeps the order small', auto.spec);
+}
+
+// Theta
+{
+  const lin = []; for (let i = 0; i < 60; i++) lin.push(50 + 1.2 * i + gauss());
+  const th = MD.fitTheta(lin, 1);
+  ok(th, 'Theta fits');
+  const f = th.forecast(6).mean;
+  ok(f[5] > f[0], 'Theta extrapolates an upward drift');
+  close((f[5] - f[0]) / 5, 0.6, 0.45, 'Theta drift is about half the OLS slope');
+}
+
+// Regression models
+{
+  const m = 4;
+  const sy = mkSeasonal(48, m, 100, 2, 15, 1);
+  const lm = MD.fitTSLM(sy, m);
+  ok(lm, 'TSLM fits');
+  const f = lm.forecast(4);
+  ok(f.mean.every(isFinite) && f.sd.every((v) => v > 0), 'TSLM produces finite forecasts with positive standard errors');
+  const har = MD.fitHarmonic(sy, m);
+  ok(har, 'harmonic regression fits');
+  ok(har.forecast(4).mean.every(isFinite), 'harmonic forecasts are finite');
+}
+
+// STL hybrids
+{
+  const m = 12;
+  const sy = mkSeasonal(96, m, 300, 1, 40, 4);
+  const se = MD.fitSTLHybrid(sy, m, 'ets');
+  const sa = MD.fitSTLHybrid(sy, m, 'arima');
+  ok(se, 'STL+ETS fits');
+  ok(sa, 'STL+ARIMA fits');
+  ok(se.forecast(12).mean.every(isFinite), 'STL+ETS forecasts are finite');
+  ok(sa.forecast(12).mean.every(isFinite), 'STL+ARIMA forecasts are finite');
+}
+
+// Intermittent demand
+{
+  const inter = [];
+  for (let i = 0; i < 80; i++) inter.push(rand() < 0.3 ? Math.round(5 + 3 * Math.abs(gauss())) : 0);
+  const pat = ST.demandPattern(inter);
+  ok(pat.intermittent, 'intermittent pattern detected', pat.pattern + ' ADI=' + pat.adi.toFixed(2));
+  const cr = MD.fitCroston(inter, 'croston');
+  const sba = MD.fitCroston(inter, 'sba');
+  const tsb = MD.fitCroston(inter, 'tsb');
+  ok(cr && sba && tsb, 'Croston, SBA and TSB all fit');
+  const rate = cr.forecast(4).mean[0];
+  const truth = 0.3 * N.mean(inter.filter((v) => v > 0));
+  ok(Math.abs(rate - truth) / truth < 0.5, 'Croston rate is in the right ballpark',
+    'got ' + rate.toFixed(2) + ' vs ' + truth.toFixed(2));
+  ok(sba.forecast(1).mean[0] < cr.forecast(1).mean[0], 'SBA applies a downward bias correction');
+}
+
+/* --------------------------------------------------------------- metrics */
+section('Accuracy metrics and cross-validation');
+{
+  const actual = [10, 20, 30], pred = [12, 18, 33];
+  const sc = SEL.scaleFactor([1, 2, 3, 4, 5, 6], 1);
+  close(sc.value, 1, 1e-12, 'scale factor of a unit ramp');
+  const mm = SEL.errorMetrics(actual, pred, sc.value);
+  close(mm.mae, (2 + 2 + 3) / 3, 1e-12, 'MAE');
+  close(mm.rmse, Math.sqrt((4 + 4 + 9) / 3), 1e-12, 'RMSE');
+  close(mm.me, (-2 + 2 - 3) / 3, 1e-12, 'ME');
+  close(mm.mape, 100 * ((2 / 10) + (2 / 20) + (3 / 30)) / 3, 1e-10, 'MAPE');
+  close(mm.mase, mm.mae / 1, 1e-12, 'MASE');
+
+  const plan = SEL.cvPlan(60, 12, 6, {});
+  ok(plan.feasible && plan.folds.length >= 3, 'CV plan produces several folds', 'folds=' + plan.folds.length);
+  ok(plan.folds.every((f) => f.origin >= plan.minTrain && f.origin + f.h <= 60), 'CV folds stay inside the series');
+  const tiny = SEL.cvPlan(9, 1, 3, {});
+  ok(!tiny.feasible || tiny.folds.length >= 1, 'CV plan degrades gracefully on a short series');
+
+  close(SEL.coverage([1, 2, 3, 4], [0, 0, 0, 10], [2, 3, 4, 20]), 0.75, 1e-12, 'interval coverage');
+}
+
+/* -------------------------------------------------------------- pipeline */
+section('End-to-end pipeline');
+
+(async function () {
+  // 1. Seasonal series with trend
+  {
+    const m = 12;
+    const y = mkSeasonal(96, m, 400, 2, 50, 6);
+    const run = await SEL.run(y, m, { horizon: 12, transform: 'none' });
+    ok(run.winner, 'pipeline selects a winner', run.winner && run.winner.model.name);
+    ok(run.results.length >= 8, 'many methods evaluated', 'n=' + run.results.length);
+    ok(run.forecast.mean.length === 12, 'forecast has the requested horizon');
+    ok(run.forecast.mean.every(isFinite), 'forecast values are finite');
+    ok(run.forecast.levels[95].lower.every((v, i) => v <= run.forecast.mean[i] + 1e-9), '95% lower bound sits below the mean');
+    ok(run.forecast.levels[95].upper.every((v, i) => v >= run.forecast.mean[i] - 1e-9), '95% upper bound sits above the mean');
+    ok(run.forecast.levels[95].upper.every((v, i) => v >= run.forecast.levels[80].upper[i] - 1e-9),
+      '95% band is wider than the 80% band');
+    // The chosen method should beat the seasonal naive benchmark
+    const snaive = run.results.find((r) => r.id === 'snaive');
+    if (snaive && snaive.cv && run.winner.cv) {
+      ok(run.winner.cv.mase <= snaive.cv.mase + 1e-9, 'winner is no worse than seasonal naive out of sample',
+        run.winner.cv.mase.toFixed(3) + ' vs ' + snaive.cv.mase.toFixed(3));
+    }
+    // Forecast should continue the seasonal shape
+    const truth = [];
+    for (let i = 96; i < 108; i++) truth.push(400 + 2 * i + 50 * Math.sin(2 * Math.PI * (i % m) / m));
+    const mape = N.mean(run.forecast.mean.map((v, i) => Math.abs(v - truth[i]) / truth[i])) * 100;
+    ok(mape < 10, 'end-to-end seasonal forecast is within 10% of the truth', 'MAPE=' + mape.toFixed(2) + '%');
+  }
+
+  // 2. Short non-seasonal series (the 10-period floor the brief calls for)
+  {
+    const y = [12, 14, 13, 16, 18, 17, 20, 22, 21, 24];
+    const run = await SEL.run(y, 1, { horizon: 5, transform: 'none' });
+    ok(run.winner, 'pipeline handles a 10-point series');
+    ok(run.forecast.mean.length === 5 && run.forecast.mean.every(isFinite), 'short-series forecast is finite');
+    ok(run.forecast.mean[4] > run.forecast.mean[0] - 1e-9, 'short upward series keeps rising');
+  }
+
+  // 3. Pure random walk — the naive family should be competitive
+  {
+    const y = [100];
+    for (let i = 1; i < 80; i++) y.push(y[i - 1] + 2 * gauss());
+    const run = await SEL.run(y, 1, { horizon: 8, transform: 'none' });
+    ok(run.winner, 'pipeline handles a random walk', run.winner.model.name);
+    const naive = run.results.find((r) => r.id === 'naive');
+    ok(naive && naive.cv && run.winner.cv && run.winner.cv.mase <= naive.cv.mase * 1.15,
+      'random walk: winner is close to or better than naive');
+  }
+
+  // 4. Intermittent demand
+  {
+    const y = [];
+    for (let i = 0; i < 60; i++) y.push(rand() < 0.25 ? Math.round(4 + 4 * rand()) : 0);
+    const run = await SEL.run(y, 1, { horizon: 6, transform: 'none' });
+    ok(run.winner, 'pipeline handles intermittent demand', run.winner.model.name);
+    ok(run.forecast.mean.every((v) => v >= 0), 'intermittent forecasts are non-negative');
+    ok(run.results.some((r) => r.group === 'Intermittent'), 'intermittent methods were considered');
+  }
+
+  // 5. Exponential growth with the automatic transform
+  {
+    const y = [];
+    for (let i = 0; i < 60; i++) y.push(100 * Math.exp(0.04 * i) * (1 + 0.05 * gauss()));
+    const run = await SEL.run(y, 1, { horizon: 6, transform: 'auto' });
+    ok(run.winner, 'pipeline handles exponential growth');
+    ok(run.forecast.mean.every((v) => v > 0), 'forecasts stay positive');
+    ok(run.forecast.mean[5] > run.forecast.mean[0], 'growth continues');
+    const truth = 100 * Math.exp(0.04 * 65);
+    ok(Math.abs(run.forecast.mean[5] - truth) / truth < 0.30,
+      'exponential extrapolation is within 30% at h=6', 'got ' + run.forecast.mean[5].toFixed(0) + ' vs ' + truth.toFixed(0));
+  }
+
+  // 6. Flat constant series should not crash anything
+  {
+    const y = N.rep(42, 30);
+    const run = await SEL.run(y, 1, { horizon: 4, transform: 'none' });
+    ok(run.winner, 'pipeline handles a perfectly flat series');
+    ok(run.forecast.mean.every((v) => Math.abs(v - 42) < 1e-6), 'flat series forecasts stay at 42');
+  }
+
+  // 7. Insight generation
+  {
+    const m = 12;
+    const y = mkSeasonal(72, m, 250, 1.2, 35, 5);
+    const report = INS.analyse(y, m, {
+      periods: null, freq: { m: 12, unit: 'month', name: 'Monthly' }, name: 'Test series'
+    });
+    ok(report && report.sections && report.sections.length >= 5, 'insight report has sections',
+      report ? 'n=' + report.sections.length : 'none');
+    ok(report.headline && report.headline.length > 20, 'insight report has a headline');
+    ok(report.findings.length >= 4, 'several findings generated', 'n=' + report.findings.length);
+    ok(report.findings.some((f) => /season/i.test(f.title + f.body)), 'seasonality is reported');
+    ok(report.findings.some((f) => /trend|growth/i.test(f.title + f.body)), 'trend is reported');
+    ok(report.quality && typeof report.quality.score === 'number', 'data quality score computed');
+  }
+
+  /* -------------------------------------------------------------- summary */
+  console.log('\n' + '─'.repeat(60));
+  if (fail === 0) {
+    console.log('\x1b[32m✓ all ' + pass + ' checks passed\x1b[0m');
+  } else {
+    console.log('\x1b[31m✗ ' + fail + ' of ' + (pass + fail) + ' checks failed\x1b[0m');
+    failures.forEach((f) => console.log('  \x1b[31m•\x1b[0m ' + f));
+  }
+  console.log('─'.repeat(60));
+  process.exit(fail === 0 ? 0 : 1);
+})();
