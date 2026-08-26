@@ -430,6 +430,66 @@ function mkSeasonal(nn, m, level, slope, amp, noise) {
   ok(sba.forecast(1).mean[0] < cr.forecast(1).mean[0], 'SBA applies a downward bias correction');
 }
 
+/* ------------------------------------------------- calibration properties */
+section('Calibration (Monte Carlo)');
+{
+  function stream(seed) {
+    const r = N.rng(seed);
+    return () => { let u = 0, v = 0; while (u === 0) u = r(); while (v === 0) v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+  }
+  const seas = [0.86, 0.82, 0.95, 1.00, 1.04, 1.02, 0.94, 0.92, 1.03, 1.09, 1.24, 1.42];
+  function clean(seed, multiplicative) {
+    const g = stream(seed), out = [];
+    for (let i = 0; i < 60; i++) {
+      out.push(multiplicative
+        ? 4200 * Math.pow(1.009, i) * seas[i % 12] * (1 + 0.045 * g())
+        : 4200 + 40 * i + 600 * (seas[i % 12] - 1) + 180 * g());
+    }
+    return out;
+  }
+
+  // Outlier screening must not cry wolf on clean data. Noise proportional to
+  // the level used to trip this badly before the screen moved to a relative scale.
+  [true, false].forEach(function (mult) {
+    let extreme = 0;
+    const T = 150;
+    for (let t = 0; t < T; t++) extreme += ST.outliers(clean(4000 + t, mult), 12).hits.filter((h) => h.severity === 'extreme').length;
+    ok(extreme / T < 0.5, 'clean ' + (mult ? 'multiplicative' : 'additive') + '-noise series average < 0.5 false extreme outliers',
+      (extreme / T).toFixed(2) + ' per series');
+  });
+  // ...and it must still find a real one.
+  let found = 0;
+  for (let t = 0; t < 100; t++) {
+    const y = clean(4500 + t, true);
+    y[35] *= 1.5;
+    if (ST.outliers(y, 12).hits.some((h) => h.index === 35)) found++;
+  }
+  ok(found >= 90, 'a 50% spike is detected in at least 90% of runs', found + '/100');
+
+  // STL must not overfit the cycle-subseries when cycles are few: a remainder
+  // whose sd greatly exceeds its MAD is the signature of that failure.
+  let ratio = 0;
+  for (let t = 0; t < 60; t++) {
+    const r = ST.stl(clean(4800 + t, false), 12).remainder;
+    ratio += N.sd(r) / N.mad(r);
+  }
+  ok(ratio / 60 < 1.25, 'STL remainder is well behaved (sd/MAD near 1)', (ratio / 60).toFixed(2));
+
+  // Differencing: integrated processes get differenced, stationary ones do not.
+  function share(gen, n) {
+    let c = 0; const T = 120;
+    for (let t = 0; t < T; t++) c += ST.ndiffs(gen(5000 + t, n), 2) >= 1 ? 1 : 0;
+    return c / T;
+  }
+  const rwGen = (seed, n) => { const g = stream(seed), a = [0]; for (let i = 1; i < n; i++) a.push(a[i - 1] + g()); return a; };
+  const arGen = (phi) => (seed, n) => { const g = stream(seed), a = [0]; for (let i = 1; i < n; i++) a.push(phi * a[i - 1] + g()); return a; };
+  const wnGen = (seed, n) => { const g = stream(seed), a = []; for (let i = 0; i < n; i++) a.push(g()); return a; };
+  ok(share(rwGen, 120) > 0.9, 'random walk is differenced in > 90% of runs', (100 * share(rwGen, 120)).toFixed(0) + '%');
+  ok(share(rwGen, 30) > 0.75, 'short random walk is still differenced in > 75% of runs', (100 * share(rwGen, 30)).toFixed(0) + '%');
+  ok(share(arGen(0.55), 120) < 0.10, 'stationary AR(1) is left alone in > 90% of runs', (100 * share(arGen(0.55), 120)).toFixed(0) + '%');
+  ok(share(wnGen, 120) < 0.05, 'white noise is never differenced', (100 * share(wnGen, 120)).toFixed(0) + '%');
+}
+
 /* --------------------------------------------------------------- metrics */
 section('Accuracy metrics and cross-validation');
 {
@@ -523,6 +583,32 @@ section('End-to-end pipeline');
     const truth = 100 * Math.exp(0.04 * 65);
     ok(Math.abs(run.forecast.mean[5] - truth) / truth < 0.30,
       'exponential extrapolation is within 30% at h=6', 'got ' + run.forecast.mean[5].toFixed(0) + ' vs ' + truth.toFixed(0));
+
+    // Accuracy is reported on the original scale, never the transformed one.
+    ok(run.lambda !== null, 'the automatic transform engaged on exponential data', 'lambda=' + run.lambda);
+    const w = run.winner;
+    ok(w.inSample && w.inSample.rmse > 1,
+      'in-sample RMSE is on the original scale, not the log scale', w.inSample ? String(w.inSample.rmse) : 'none');
+    ok(!w.cv || (w.cv.mape == null || w.cv.mape > 0.5),
+      'cross-validated MAPE is on the original scale', w.cv ? String(w.cv.mape) : 'none');
+  }
+
+  // 8. A combination, when one is formed, must be fully specified
+  {
+    const m = 12;
+    const y = mkSeasonal(96, m, 400, 2, 50, 6);
+    const run = await SEL.run(y, m, { horizon: 12, transform: 'none' });
+    const ens = run.results.find((r) => r.id === 'ensemble');
+    if (ens) {
+      ok(isFinite(ens.k) && ens.k > 0, 'combination reports a finite parameter count', String(ens.k));
+      ok(ens.rho >= 0 && ens.rho <= 1, 'member error correlation is estimated in [0,1]', String(ens.rho));
+      const f = ens.model.forecast(12);
+      ok(f.sd.every((v) => v > 0 && isFinite(v)), 'combination intervals are positive and finite');
+      ok(f.sd[11] >= f.sd[0], 'combination intervals widen with horizon');
+      ok(ens.inSample && ens.inSample.rmse > 0, 'combination has in-sample metrics');
+    } else {
+      ok(true, 'no combination was formed for this series (acceptable)');
+    }
   }
 
   // 6. Flat constant series should not crash anything

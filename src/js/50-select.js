@@ -54,6 +54,21 @@
     };
   };
 
+  /** Pearson correlation, or null when either series is constant. */
+  function correlation(a, b) {
+    const n = Math.min(a.length, b.length);
+    if (n < 3) return null;
+    const ma = N.mean(a.slice(0, n)), mb = N.mean(b.slice(0, n));
+    let sab = 0, sa = 0, sb = 0;
+    for (let i = 0; i < n; i++) {
+      const da = a[i] - ma, db = b[i] - mb;
+      sab += da * db; sa += da * da; sb += db * db;
+    }
+    if (!(sa > 0) || !(sb > 0)) return null;
+    return sab / Math.sqrt(sa * sb);
+  }
+  SEL.correlation = correlation;
+
   /** Share of realised values that fell inside the stated interval. */
   SEL.coverage = function (actual, lower, upper) {
     let hit = 0, n = 0;
@@ -185,8 +200,13 @@
     return { folds: folds, h: maxH, minTrain: minTrain, feasible: folds.length >= 2 };
   };
 
-  /** Run one model entry across every fold and score it. */
-  SEL.crossValidate = function (entry, y, m, plan) {
+  /**
+   * Run one model entry across every fold and score it.
+   * `back` maps the modelling scale back to the original one, so every reported
+   * metric means what its name says even when a Box-Cox transform is in play.
+   */
+  SEL.crossValidate = function (entry, y, m, plan, back) {
+    back = back || function (a) { return a; };
     const perFold = [];
     const actualAll = [], predAll = [];
     const byHorizon = {};
@@ -201,15 +221,21 @@
       let fc = null;
       try { fc = fit.forecast(fold.h); } catch (e) { fc = null; }
       if (!fc || !fc.mean || fc.mean.some((v) => !isFinite(v))) { failures++; perFold.push(null); return; }
-      const scale = SEL.scaleFactor(train, m);
-      perFold.push({ origin: fold.origin, pred: fc.mean, actual: actual, scale: scale.value });
-      for (let i = 0; i < actual.length; i++) {
-        actualAll.push(actual[i]);
-        predAll.push(fc.mean[i]);
+      const trainO = back(train), actualO = back(actual), predO = back(fc.mean);
+      const scale = SEL.scaleFactor(trainO, m);
+      // `predT` keeps the modelling-scale forecast so a combination can be
+      // formed exactly the way the combination model itself forms it.
+      perFold.push({
+        origin: fold.origin, pred: predO, actual: actualO,
+        predT: fc.mean, scale: scale.value
+      });
+      for (let i = 0; i < actualO.length; i++) {
+        actualAll.push(actualO[i]);
+        predAll.push(predO[i]);
         const key = i + 1;
         (byHorizon[key] = byHorizon[key] || { a: [], p: [], s: [] });
-        byHorizon[key].a.push(actual[i]);
-        byHorizon[key].p.push(fc.mean[i]);
+        byHorizon[key].a.push(actualO[i]);
+        byHorizon[key].p.push(predO[i]);
         byHorizon[key].s.push(scale.value);
       }
     });
@@ -319,6 +345,11 @@
     if (lambda !== null && N.min(yRaw) > 0) y = ST.boxCox(yRaw, lambda);
     else lambda = null;
 
+    // Every reported accuracy figure is computed on the original scale.
+    const back = lambda === null
+      ? function (a) { return a.slice(); }
+      : function (a) { return ST.invBoxCox(a, lambda); };
+
     const floorAtZero = opts.allowNegative === false ||
       (opts.allowNegative == null && N.min(yRaw) >= 0);
 
@@ -366,11 +397,11 @@
 
       let cv = null;
       if (plan.feasible) {
-        try { cv = SEL.crossValidate(entry, y, m, plan); } catch (e) { cv = null; }
+        try { cv = SEL.crossValidate(entry, y, m, plan, back); } catch (e) { cv = null; }
       }
-      const scale = SEL.scaleFactor(y, m);
+      const scale = SEL.scaleFactor(yRaw, m);
       const inSample = SEL.errorMetrics(
-        y.slice(1), full.fitted.slice(1), scale.value
+        yRaw.slice(1), back(full.fitted).slice(1), scale.value
       );
       results.push({
         id: entry.id, group: entry.group, model: full, cv: cv && cv.ok ? cv : null,
@@ -389,21 +420,42 @@
       const top = scored.slice(0, 3);
       // Average the fold-level predictions so the combination is scored honestly.
       const scaledAbs = [], scaledSq = [], actualAll = [], predAll = [];
+      const memberErrors = top.map(() => []);
       let usable = 0;
       plan.folds.forEach(function (fold, fi) {
-        const preds = top.map((t) => (t.cv.folds[fi] ? t.cv.folds[fi].pred : null));
+        const preds = top.map((t) => (t.cv.folds[fi] ? t.cv.folds[fi].predT : null));
         if (preds.some((p) => !p)) return;
         usable++;
         const scale = top[0].cv.folds[fi].scale;
         const actual = top[0].cv.folds[fi].actual;
+        // Members are averaged on the modelling scale, then mapped back once —
+        // exactly what the combination model does when it forecasts.
+        const combinedBack = back(preds[0].map(function (_, i) {
+          return N.mean(preds.map((pr) => pr[i]));
+        }));
         for (let i = 0; i < actual.length; i++) {
-          const p = N.mean(preds.map((pr) => pr[i]));
+          const p = combinedBack[i];
           const e = actual[i] - p;
           scaledAbs.push(Math.abs(e) / scale);
           scaledSq.push((e * e) / (scale * scale));
           actualAll.push(actual[i]); predAll.push(p);
+          top.forEach(function (t, k) {
+            const f = t.cv.folds[fi];
+            memberErrors[k].push(f.actual[i] - f.pred[i]);
+          });
         }
       });
+      // Mean pairwise correlation of the members' out-of-sample errors. Model
+      // errors are strongly correlated, so a combination reduces variance by
+      // much less than the 1/K that independence would give.
+      let rhoBar = 0.8, rhoPairs = 0, rhoSum = 0;
+      for (let a = 0; a < memberErrors.length; a++) {
+        for (let b = a + 1; b < memberErrors.length; b++) {
+          const r = correlation(memberErrors[a], memberErrors[b]);
+          if (r != null) { rhoSum += r; rhoPairs++; }
+        }
+      }
+      if (rhoPairs) rhoBar = N.clamp(rhoSum / rhoPairs, 0, 1);
       if (usable >= 2 && scaledAbs.length) {
         const raw = SEL.errorMetrics(actualAll, predAll, null);
         const members = top.map((t) => t.model);
@@ -415,20 +467,25 @@
             name: combinedName, family: 'Combination', spec: 'Mean combination',
             fitted: y.map(function (_, i) { return N.mean(members.map((mm) => mm.fitted[i])); }),
             resid: y.map(function (v, i) { return v - N.mean(members.map((mm) => mm.fitted[i])); }),
-            k: N.mean(members.map((mm) => mm.k)),
+            k: members.reduce((a, mm) => a + mm.k, 0),
             aicc: NaN, aic: NaN, bic: NaN, loglik: NaN,
             sigma2: N.mean(members.map((mm) => mm.sigma2)),
             describeParams: function () { return 'equal-weight mean of: ' + members.map((mm) => mm.spec).join(', '); },
             forecast: function (h, wantPaths) {
               const fcs = members.map((mm) => mm.forecast(h, wantPaths));
+              const K = fcs.length;
               const mean = [], sd = [];
               for (let i = 0; i < h; i++) {
                 mean.push(N.mean(fcs.map((f) => f.mean[i])));
-                // Variance of the combination, ignoring cross-model covariance
-                // beyond the shared component — the usual conservative choice.
+                // Total variance splits into within-model and between-model
+                // parts. Within: averaging K errors with mean correlation rho
+                // leaves sigma^2 (1 + (K-1) rho) / K. Between: how much the
+                // members disagree, which no single member's interval knows about.
                 const sds = fcs.map((f) => (f.sd ? f.sd[i] : null)).filter((v) => v != null);
-                const disp = N.sd(fcs.map((f) => f.mean[i])) || 0;
-                sd.push(sds.length ? Math.sqrt(N.mean(sds.map((s) => s * s)) * 0.85 + disp * disp) : disp);
+                const between = K > 1 ? N.variance(fcs.map((f) => f.mean[i])) : 0;
+                if (!sds.length) { sd.push(Math.sqrt(between)); continue; }
+                const within = N.mean(sds.map((s) => s * s)) * (1 + (K - 1) * rhoBar) / K;
+                sd.push(Math.sqrt(Math.max(0, within + (isFinite(between) ? between : 0))));
               }
               return { mean: mean, sd: sd };
             }
@@ -440,9 +497,12 @@
             nPoints: scaledAbs.length, horizonProfile: [], folds: []
           },
           inSample: null,
+          k: members.reduce((a, mm) => a + mm.k, 0),
+          rho: rhoBar,
           aicc: NaN, aic: NaN, bic: NaN
         };
-        ensemble.inSample = SEL.errorMetrics(y.slice(1), ensemble.model.fitted.slice(1), SEL.scaleFactor(y, m).value);
+        ensemble.inSample = SEL.errorMetrics(
+          yRaw.slice(1), back(ensemble.model.fitted).slice(1), SEL.scaleFactor(yRaw, m).value);
         results.push(ensemble);
       }
     }

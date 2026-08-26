@@ -432,6 +432,16 @@
 
     const freq = DATA.inferFrequency(periods);
 
+    // Dates read from a spreadsheet arrive as raw days. Once the frequency is
+    // known, relabel them in its natural form ("Q1 2019" rather than
+    // "2019-01-01") — but leave labels the user already wrote that way alone.
+    if (freq.unit !== 'index' && freq.unit !== 'day' && freq.unit !== 'hour') {
+      periods = periods.map(function (p) {
+        if (!p.date || p.kind !== 'day') return p;
+        return { kind: freq.unit, date: p.date, label: DATA.formatPeriod(p.date, freq.unit) };
+      });
+    }
+
     /* --- 4. series --- */
     const series = [];
     dataRowCandidates.forEach(function (r) {

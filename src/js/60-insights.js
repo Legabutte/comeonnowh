@@ -43,9 +43,16 @@
   }
   function plural(n, one, many) { return n === 1 ? one : (many || one + 's'); }
 
+  /** "p < 0.001" or "p = 0.042" — avoids the "p = < 0.001" double symbol. */
+  function pstr(p) {
+    if (p == null || !isFinite(p)) return 'p = —';
+    return p < 0.001 ? 'p < 0.001' : 'p = ' + p.toFixed(3);
+  }
+
   INS.fmt = fmt;
   INS.pct = pct;
   INS.pval = pval;
+  INS.pstr = pstr;
 
   /* ------------------------------------------------------- period labelling */
 
@@ -212,14 +219,14 @@
       const weak = slopeP > 0.10 && mk.p > 0.10;
       if (weak) {
         addFinding('info', 'No reliable trend',
-          'Neither the fitted linear trend (slope ' + fmt(slope) + ' per ' + unit + ', p = ' + pval(slopeP) + ') nor the ' +
-          'non-parametric Mann–Kendall test (p = ' + pval(mk.p) + ') finds a direction that stands out from the noise. ' +
+          'Neither the fitted linear trend (slope ' + fmt(slope) + ' per ' + unit + ', ' + pstr(slopeP) + ') nor the ' +
+          'non-parametric Mann–Kendall test (' + pstr(mk.p) + ') finds a direction that stands out from the noise. ' +
           'The series is best described as fluctuating around a level of about ' + fmt(d.mean) + '.', 'trend');
       } else {
         addFinding(strong ? 'key' : 'info', (strong ? 'Clear ' : 'Mild ') + dir + ' trend',
           'The series moves ' + fmt(Math.abs(slope)) + ' per ' + unit + ' on average' +
           (relSlope != null ? ' (' + pct(Math.abs(relSlope)) .replace('+', '') + ' of the mean level)' : '') +
-          ', with a linear-trend p-value of ' + pval(slopeP) + ' and Mann–Kendall p = ' + pval(mk.p) + '. ' +
+          ', with ' + pstr(slopeP) + ' for the linear trend and ' + pstr(mk.p) + ' for Mann–Kendall. ' +
           'The robust Theil–Sen slope is ' + fmt(mk.sensSlope) + ' per ' + unit + '. ' +
           'Over the whole history the level moved from ' + fmt(d.first) + ' to ' + fmt(d.last) +
           (d.totalChangePct != null ? ' (' + pct(d.totalChangePct) + ')' : '') + '.', 'trend');
@@ -275,11 +282,11 @@
           (a1 > 0.7 ? 'Values carry over heavily from one ' + unit + ' to the next, which is what makes the series forecastable at all. '
             : a1 > 0 ? 'There is useful short-term memory to exploit. '
               : 'Consecutive values tend to move in opposite directions — a sign of over-correction or of an alternating reporting artefact. ') +
-          'Ljung–Box on ' + lb.lags + ' lags gives p = ' + pval(lb.p) + '.', 'dynamics');
+          'Ljung–Box on ' + lb.lags + ' lags gives ' + pstr(lb.p) + '.', 'dynamics');
       } else {
         addFinding('warn', 'Little exploitable structure',
           'The lag-1 autocorrelation (' + a1.toFixed(2) + ') sits inside the ±' + acfCrit.toFixed(2) + ' noise band and Ljung–Box ' +
-          'returns p = ' + pval(lb.p) + '. The series behaves close to independent draws around its level, so no method ' +
+          'returns ' + pstr(lb.p) + '. The series behaves close to independent draws around its level, so no method ' +
           'will beat a simple average by much — expect wide intervals and treat point forecasts with caution.', 'dynamics');
       }
     }
@@ -289,8 +296,8 @@
       const agree = (adfSays === 'stationary' && kpssSays === 'stationary') || (adfSays === 'unit root' && kpssSays === 'non-stationary');
       addFinding(agree ? 'info' : 'warn',
         agree ? (adfSays === 'stationary' ? 'Stationary in level' : 'Needs differencing') : 'Ambiguous stationarity',
-        'ADF p = ' + pval(adf.p) + (adf.truncated ? ' (at the table limit)' : '') +
-        ', KPSS p = ' + pval(kpss.p) + (kpss.truncated ? ' (at the table limit)' : '') + '. ' +
+        'ADF ' + pstr(adf.p) + (adf.truncated ? ' (at the table limit)' : '') +
+        ', KPSS ' + pstr(kpss.p) + (kpss.truncated ? ' (at the table limit)' : '') + '. ' +
         (agree
           ? (adfSays === 'stationary'
             ? 'Both tests point the same way: the series varies around a stable level, so differencing is unnecessary.'
@@ -315,7 +322,7 @@
     }
     if (het && het.p < 0.05) {
       addFinding('warn', het.increasing ? 'Variance grows over time' : 'Variance shrinks over time',
-        'A Breusch–Pagan style test on the detrended residuals returns p = ' + pval(het.p) + ', so the spread is ' +
+        'A Breusch–Pagan style test on the detrended residuals returns ' + pstr(het.p) + ', so the spread is ' +
         (het.increasing ? 'widening' : 'narrowing') + ' as the series progresses. ' +
         (guerrero && het.increasing
           ? 'A variance-stabilising transform (Box–Cox λ ≈ ' + guerrero.lambda.toFixed(2) + ') would even this out; the "Auto" transform setting will apply one.'
@@ -323,7 +330,7 @@
     }
     if (jb && jb.p < 0.05) {
       addFinding('info', 'Non-normal distribution',
-        'Jarque–Bera returns p = ' + pval(jb.p) + ' (skewness ' + jb.skew.toFixed(2) + ', excess kurtosis ' + jb.kurt.toFixed(2) + '). ' +
+        'Jarque–Bera returns ' + pstr(jb.p) + ' (skewness ' + jb.skew.toFixed(2) + ', excess kurtosis ' + jb.kurt.toFixed(2) + '). ' +
         (Math.abs(jb.skew) > 0.8 ? 'The ' + (jb.skew > 0 ? 'right' : 'left') + ' tail is the long one. ' : '') +
         (jb.kurt > 1.5 ? 'Fat tails mean occasional large surprises are normal for this series. ' : '') +
         'Interval widths from Gaussian formulas will be approximate; the simulated intervals used for exponential ' +
@@ -466,9 +473,9 @@
         items: [
           { label: 'First → last', value: fmt(d.first) + ' → ' + fmt(d.last) },
           { label: 'Total change', value: fmt(d.totalChange) + (d.totalChangePct != null ? ' (' + pct(d.totalChangePct) + ')' : '') },
-          { label: 'Linear slope', value: slope != null ? fmt(slope) + ' / ' + unit : '—', hint: 'p = ' + pval(slopeP) },
+          { label: 'Linear slope', value: slope != null ? fmt(slope) + ' / ' + unit : '—', hint: pstr(slopeP) },
           { label: 'Theil–Sen slope', value: mk ? fmt(mk.sensSlope) + ' / ' + unit : '—', hint: 'robust to outliers' },
-          { label: 'Mann–Kendall', value: mk ? 'z = ' + mk.z.toFixed(2) : '—', hint: mk ? 'p = ' + pval(mk.p) : '' },
+          { label: 'Mann–Kendall', value: mk ? 'z = ' + mk.z.toFixed(2) : '—', hint: mk ? pstr(mk.p) : '' },
           { label: 'CAGR', value: d.cagr != null ? pct(d.cagr, 2) + ' / ' + unit : '—' },
           { label: 'Median growth', value: d.medianGrowth != null ? pct(d.medianGrowth, 2) : '—' },
           { label: 'Growth volatility', value: d.growthVol != null ? (d.growthVol * 100).toFixed(1) + ' pp' : '—' },
@@ -482,12 +489,12 @@
           { label: 'ACF lag 1', value: acf[1] != null ? acf[1].toFixed(3) : '—', hint: '95% band ±' + acfCrit.toFixed(3) },
           { label: 'ACF lag ' + (m >= 2 ? m : 2), value: acf[m >= 2 ? m : 2] != null ? acf[m >= 2 ? m : 2].toFixed(3) : '—' },
           { label: 'PACF lag 1', value: pacf[0] != null ? pacf[0].toFixed(3) : '—' },
-          { label: 'Ljung–Box', value: 'Q = ' + lb.statistic.toFixed(1), hint: lb.lags + ' lags, p = ' + pval(lb.p) },
+          { label: 'Ljung–Box', value: 'Q = ' + lb.statistic.toFixed(1), hint: lb.lags + ' lags, ' + pstr(lb.p) },
           { label: 'ADF (unit root)', value: adf ? adf.statistic.toFixed(2) : '—', hint: adf ? 'p ' + (adf.truncated ? (adf.truncated === 'lower' ? '< 0.01' : '> 0.99') : '= ' + pval(adf.p)) : 'needs ≥ 14 points' },
           { label: 'KPSS (stationarity)', value: kpss ? kpss.statistic.toFixed(3) : '—', hint: kpss ? 'p ' + (kpss.truncated === 'lower' ? '< 0.01' : kpss.truncated === 'upper' ? '> 0.10' : '= ' + pval(kpss.p)) : '' },
           { label: 'Differences needed', value: String(nd) + (nsd ? ' + ' + nsd + ' seasonal' : '') },
-          { label: 'Heteroscedasticity', value: het ? 'p = ' + pval(het.p) : '—', hint: het ? (het.p < 0.05 ? (het.increasing ? 'variance rising' : 'variance falling') : 'constant variance') : '' },
-          { label: 'Jarque–Bera', value: jb ? jb.statistic.toFixed(2) : '—', hint: jb ? 'p = ' + pval(jb.p) : '' }
+          { label: 'Heteroscedasticity', value: het ? pstr(het.p) : '—', hint: het ? (het.p < 0.05 ? (het.increasing ? 'variance rising' : 'variance falling') : 'constant variance') : '' },
+          { label: 'Jarque–Bera', value: jb ? jb.statistic.toFixed(2) : '—', hint: jb ? pstr(jb.p) : '' }
         ]
       }
     ];
@@ -592,18 +599,18 @@
     for (let i = 1; i < acf.length; i++) if (Math.abs(acf[i]) > crit) breaches.push(i);
 
     const verdicts = [];
-    if (lb.p > 0.05) verdicts.push({ ok: true, text: 'Residuals show no significant autocorrelation (Ljung–Box p = ' + pval(lb.p) + ' on ' + lb.lags + ' lags). The model has extracted the available structure.' });
-    else verdicts.push({ ok: false, text: 'Residuals are still autocorrelated (Ljung–Box p = ' + pval(lb.p) + '), with lag' + (breaches.length === 1 ? ' ' : 's ') + breaches.slice(0, 5).join(', ') + ' outside the noise band. Some predictable structure remains unmodelled, so the intervals are likely too narrow.' });
+    if (lb.p > 0.05) verdicts.push({ ok: true, text: 'Residuals show no significant autocorrelation (Ljung–Box ' + pstr(lb.p) + ' on ' + lb.lags + ' lags). The model has extracted the available structure.' });
+    else verdicts.push({ ok: false, text: 'Residuals are still autocorrelated (Ljung–Box ' + pstr(lb.p) + '), with lag' + (breaches.length === 1 ? ' ' : 's ') + breaches.slice(0, 5).join(', ') + ' outside the noise band. Some predictable structure remains unmodelled, so the intervals are likely too narrow.' });
 
-    if (biasP > 0.05) verdicts.push({ ok: true, text: 'Residuals are centred on zero (mean ' + fmt(mean) + ', p = ' + pval(biasP) + ') — the forecast is unbiased in sample.' });
-    else verdicts.push({ ok: false, text: 'Residuals have a non-zero mean of ' + fmt(mean) + ' (p = ' + pval(biasP) + '), so the model is systematically ' + (mean > 0 ? 'under' : 'over') + '-forecasting.' });
+    if (biasP > 0.05) verdicts.push({ ok: true, text: 'Residuals are centred on zero (mean ' + fmt(mean) + ', ' + pstr(biasP) + ') — the forecast is unbiased in sample.' });
+    else verdicts.push({ ok: false, text: 'Residuals have a non-zero mean of ' + fmt(mean) + ' (' + pstr(biasP) + '), so the model is systematically ' + (mean > 0 ? 'under' : 'over') + '-forecasting.' });
 
-    if (jb && jb.p > 0.05) verdicts.push({ ok: true, text: 'Residuals are consistent with normality (Jarque–Bera p = ' + pval(jb.p) + '), which supports the stated interval widths.' });
-    else if (jb) verdicts.push({ ok: false, text: 'Residuals depart from normality (Jarque–Bera p = ' + pval(jb.p) + ', skewness ' + jb.skew.toFixed(2) + ', excess kurtosis ' + jb.kurt.toFixed(2) + '). Interval widths are approximate, particularly in the tails.' });
+    if (jb && jb.p > 0.05) verdicts.push({ ok: true, text: 'Residuals are consistent with normality (Jarque–Bera ' + pstr(jb.p) + '), which supports the stated interval widths.' });
+    else if (jb) verdicts.push({ ok: false, text: 'Residuals depart from normality (Jarque–Bera ' + pstr(jb.p) + ', skewness ' + jb.skew.toFixed(2) + ', excess kurtosis ' + jb.kurt.toFixed(2) + '). Interval widths are approximate, particularly in the tails.' });
 
     if (het) {
-      if (het.p > 0.05) verdicts.push({ ok: true, text: 'Residual variance is stable over time (p = ' + pval(het.p) + ').' });
-      else verdicts.push({ ok: false, text: 'Residual variance is ' + (het.increasing ? 'increasing' : 'decreasing') + ' over time (p = ' + pval(het.p) + '); consider a variance-stabilising transform.' });
+      if (het.p > 0.05) verdicts.push({ ok: true, text: 'Residual variance is stable over time (' + pstr(het.p) + ').' });
+      else verdicts.push({ ok: false, text: 'Residual variance is ' + (het.increasing ? 'increasing' : 'decreasing') + ' over time (' + pstr(het.p) + '); consider a variance-stabilising transform.' });
     }
 
     return {

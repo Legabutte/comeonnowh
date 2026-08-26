@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forecast Studio</title>
+<meta name="description" content="Statistical analysis and automatic forecasting for time-series data.">
+<link rel="stylesheet" href="css/app.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232a78d6'/><path d='M6 22l6-7 4 4 8-11' fill='none' stroke='white' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l5-6 4 4 9-11"/></svg>
+      </span>
+      <span>Forecast Studio</span>
+      <span class="brand-sub">statistical analysis &amp; automatic forecasting</span>
+    </div>
+    <div class="topbar-spacer"></div>
+    <button class="btn btn--icon btn--ghost" id="theme-toggle" aria-label="Toggle theme"></button>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar" id="sidebar"></aside>
+    <main class="main"><div class="main-inner" id="main-inner"></div></main>
+  </div>
+</div>
+
+<script src="js/00-core.js"></script>
+<script src="js/10-xlsx.js"></script>
+<script src="js/20-data.js"></script>
+<script src="js/30-stats.js"></script>
+<script src="js/40-models.js"></script>
+<script src="js/50-select.js"></script>
+<script src="js/60-insights.js"></script>
+<script src="js/70-charts.js"></script>
+<script src="js/80-app.js"></script>
+</body>
+</html>

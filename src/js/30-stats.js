@@ -396,7 +396,12 @@
       };
     }
     const cycles = Math.floor(n / m);
-    const periodic = opts.periodic != null ? opts.periodic : cycles < 5;
+    // Each cycle-subseries holds only `cycles` observations. Fitting a local
+    // line through a handful of points overfits badly — and the robustness
+    // weights then amplify it, because the smoother chases the points it still
+    // trusts. Below a comfortable number of cycles the subseries smoother is
+    // held to a plain (degree-0) mean, which is Cleveland's "periodic" case.
+    const periodic = opts.periodic != null ? opts.periodic : cycles < 7;
     const ns = periodic ? 10 * n + 1 : nextOdd(Math.max(7, opts.ns || 11));
     const nt = nextOdd(Math.max(3, opts.nt || Math.ceil(1.5 * m / (1 - 1.5 / ns))));
     const nl = nextOdd(Math.max(3, opts.nl || m));
@@ -419,7 +424,9 @@
           const sub = idx.map((i) => detr[i]);
           const subRw = rw ? idx.map((i) => rw[i]) : null;
           const at = N.range(-1, sub.length + 1);
-          const sm = ST.loess(sub, periodic ? sub.length : Math.min(ns, sub.length), periodic ? 0 : 1, subRw, at);
+          // Degree 1 needs enough points in the subseries to be meaningful.
+          const subDegree = periodic || sub.length < 7 ? 0 : 1;
+          const sm = ST.loess(sub, subDegree === 0 ? sub.length : Math.min(ns, sub.length), subDegree, subRw, at);
           for (let j = 0; j < sm.length; j++) {
             const pos = s + (j - 1) * m + m;
             if (pos >= 0 && pos < C.length) C[pos] = sm[j];
@@ -503,14 +510,25 @@
    */
   ST.outliers = function (y, m) {
     const n = y.length;
-    let base = y, source = 'level';
+    // When the series is strictly positive its noise is usually proportional to
+    // its level. Screening on the log scale makes the residuals comparable
+    // across the whole span; otherwise late, high-level periods get flagged
+    // simply for being noisier in absolute terms.
+    const relative = N.min(y) > 0 && N.max(y) / N.min(y) > 1.5;
+    const work = relative ? y.map(Math.log) : y;
+    let base = work, source = relative ? 'relative (log-scale) deviation' : 'level';
     if (m >= 2 && n >= 2 * m + 4) {
-      const dec = ST.stl(y, m, { robust: true, outer: 5 });
-      base = dec.remainder; source = 'seasonally adjusted residual';
+      // Plain (non-robust) STL here on purpose. Robustness weights are designed
+      // to isolate extreme points into the remainder, which shrinks the MAD and
+      // turns ordinary noise into apparent outliers. The MAD is robust enough
+      // on its own to survive the handful of outliers being hunted.
+      const dec = ST.stl(work, m);
+      base = dec.remainder;
+      source = relative ? 'seasonally adjusted relative residual' : 'seasonally adjusted residual';
     } else if (n >= 12) {
       const t = N.range(0, n).map((i) => [1, i + 1]);
-      const fit = N.ols(t, y);
-      if (fit) { base = fit.resid; source = 'detrended residual'; }
+      const fit = N.ols(t, work);
+      if (fit) { base = fit.resid; source = relative ? 'detrended relative residual' : 'detrended residual'; }
     }
     const med = N.median(base);
     const mad = N.mad(base);
