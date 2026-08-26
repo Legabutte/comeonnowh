@@ -7050,27 +7050,59 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   }
   /**
-   * Offer a CSV. Some embedding contexts (a sandboxed iframe, for one) make a
-   * page-initiated download inert, so the toast always carries a clipboard
-   * fallback rather than leaving the user with nothing.
+   * Saving a file takes two routes. Opened as a local file the page writes a
+   * blob through an anchor; hosted in a viewer that mediates saves, an
+   * anchor is inert and the host's save surface is used instead. Either way
+   * the toast carries a clipboard fallback, so export is never a dead button.
    */
+  let downloadsHandle = null;
+  function hostDownloads() {
+    if (downloadsHandle) return downloadsHandle;
+    downloadsHandle = (global.claude && typeof global.claude.use === 'function')
+      ? Promise.resolve(global.claude.use('downloads')).catch(function () { return null; })
+      : Promise.resolve(null);
+    return downloadsHandle;
+  }
+
   function download(name, rows) {
     const csv = rows.map((r) => r.map(csvEscape).join(',')).join('\n');
-    let downloaded = false;
+    const data = '﻿' + csv;
+    const offerCopy = function (message) {
+      showToast(message, 'Copy CSV', function (btn) { copyText(csv, btn); });
+    };
+
+    hostDownloads().then(function (dl) {
+      if (!dl) { anchorDownload(name, data, offerCopy); return; }
+      dl.save({ filename: name, data: data })
+        .then(function () { showToast('Saved ' + name + '.'); })
+        .catch(function (err) {
+          const code = err && err.code;
+          if (code === 'declined') return;                 // the viewer said no
+          if (code === 'extension_not_enabled') {
+            // .csv sits in the extended type set and may be switched off;
+            // the same bytes as .txt open in a spreadsheet just as well.
+            const alt = name.replace(/\.csv$/i, '.txt');
+            return dl.save({ filename: alt, data: data })
+              .then(function () { showToast('Saved as ' + alt + ' — .csv saving is not enabled here.'); })
+              .catch(function (e2) { if (!e2 || e2.code !== 'declined') offerCopy('Could not save the file.'); });
+          }
+          offerCopy('Could not save the file.');
+        });
+    }, function () { anchorDownload(name, data, offerCopy); });
+  }
+
+  function anchorDownload(name, data, offerCopy) {
+    let started = false;
     try {
-      const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' });
+      const blob = new Blob([data], { type: 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url; a.download = name; a.rel = 'noopener';
       document.body.appendChild(a); a.click();
       setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 0);
-      downloaded = true;
-    } catch (e) { downloaded = false; }
-    showToast(
-      downloaded ? 'Saved ' + name + '. Blocked by your browser?' : 'Download unavailable here.',
-      'Copy CSV',
-      function (btn) { copyText(csv, btn); }
-    );
+      started = true;
+    } catch (e) { started = false; }
+    offerCopy(started ? 'Saved ' + name + '. Blocked by your browser?' : 'Download unavailable here.');
   }
 
   function copyText(text, btn) {
@@ -7244,6 +7276,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
   /* ------------------------------------------------------------- init */
 
   function init() {
+    hostDownloads();   // resolve early; the first export should not wait on it
     initTheme();
     $('#theme-toggle').addEventListener('click', toggleTheme);
     if (global.matchMedia) {

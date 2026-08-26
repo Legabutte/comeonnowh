@@ -6,6 +6,7 @@ dependencies — the statistics, the spreadsheet reader and the charts are all
 implemented from scratch.
 
 **To use it: open `dist/forecast-studio.html` in any modern browser.**
+It is one file — no build step, no server, and it never contacts the network.
 
 ---
 
@@ -98,7 +99,9 @@ Ljung–Box, bias, normality and variance stability, each with a plain-language
 verdict, plus residual plots, a histogram against a normal curve, and a Q–Q plot.
 
 Everything — the forecast, the leaderboard, the analysis and the cleaned series —
-exports to CSV.
+exports to CSV. Where a host mediates file saving, that route is used; otherwise
+the page writes the file directly. Either way the confirmation carries a
+copy-to-clipboard fallback, so export is never a dead button.
 
 ---
 
