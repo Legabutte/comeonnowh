@@ -170,17 +170,32 @@ Unweighted reconciliation makes accuracy *worse*, because it treats a reliable
 group forecast and a noisy segment forecast as equally informative. MinT is the
 default here for that reason.
 
-### How the winner is chosen
+### How the forecast is chosen
 
 By **rolling-origin cross-validation**, not by in-sample fit. Each method is
 re-fitted from scratch on a series of expanding training windows and asked to
 forecast periods it has never seen. Ranking is by **MASE** — mean absolute error
 divided by that of a naïve forecast on the same window, so *below 1 beats naïve*.
-RMSSE, sMAPE, MAPE, AICc and BIC are all reported alongside.
-
-Where a simpler method lands within 1.5% of the leader, the simpler one is
-preferred: a difference that small is noise. When the history is too short for
+RMSSE, sMAPE, MAPE, AICc and BIC are all reported alongside. Where a simpler
+method lands within 1.5% of the leader, the simpler one is preferred: a
+difference that small is noise. When the history is too short for
 cross-validation, ranking falls back to AICc and the page says so.
+
+**The ranking's job is to assemble the pool, not to name the answer.** The
+forecast is a **combination** of the leaders, because measured against real M4
+data the act of picking one is where the accuracy was being lost: on a few dozen
+observations, validation scores that differ by a few percent cannot be told
+apart, and the mistakes are asymmetric — the method that wins the validation
+windows is usually the one extrapolating the strongest trend, and when that
+trend fails to materialise the loss is large. Details and numbers under
+[How combination-over-selection was arrived at](#how-combination-over-selection-was-arrived-at).
+
+Members are aggregated by a **trimmed mean** — highest and lowest dropped at each
+step — so no single runaway member can carry the result, and a robust anchor is
+forced into the pool alongside the CV leaders. The best individual method is
+still identified and named on the page, and can be selected from the forecast
+tab. Intermittent demand is the one exception, where a single Croston-family
+model is used rather than a combination.
 
 **Prediction intervals** start from simulation for exponential smoothing
 (bootstrapping the fitted innovations), ψ-weights for ARIMA, the regression
@@ -216,31 +231,111 @@ copy-to-clipboard fallback, so export is never a dead button.
 
 ```
 node test/run-tests.js   # 299 checks over the numerical core
-node test/backtest.js    # accuracy against held-out data (REPS=32 for a tighter estimate)
+node test/backtest.js    # accuracy against held-out synthetic data (REPS=32 for a tighter estimate)
+node test/m4-benchmark.js Quarterly 500 20260827   # accuracy against real M4 competition data
 node build.js            # rebuild dist/forecast-studio.html from src/
 ```
 
-### Measured accuracy
+### Measured accuracy on real competition data
 
-`test/backtest.js` fits the pipeline on a training history and scores it against
-a tail it never saw, against three references fitted on exactly the same
-training data. Six synthetic worlds — quarterly infrastructure revenue, monthly
-retail, damped growth, a series with a business cycle on top of its seasonality,
-a near-random-walk price index and a slow linear trend — at 16 replications each:
+Synthetic benchmarks grade their author's homework. The numbers that matter come
+from the **M4 competition** — 100,000 real series, the standard benchmark in this
+field — scored with the competition's own metrics against its own reference
+method.
+
+`test/m4-benchmark.js` implements M4's sMAPE, MASE and **OWA**, and its Naive2
+reference (the 90% autocorrelation seasonality test, classical multiplicative
+adjustment, then a naïve forecast with the seasonality put back). Naive2 scores
+OWA 1.000 by construction, so every other number is read against it: **below 1
+beats the benchmark.** The data is not vendored; the file header says where to
+fetch it.
+
+Two held-out samples, on a seed never used while developing the selection rule —
+500 Quarterly series (h = 8) and 300 Monthly series (h = 18):
+
+| | Quarterly OWA | Monthly OWA |
+|---|---|---|
+| **Forecast Studio** | **0.901** | **0.858** |
+| Theta | 0.896 | 0.905 |
+| auto-ETS | 0.923 | 0.883 |
+| auto-ARIMA | 0.953 | 0.870 |
+| Naive2 (reference) | 1.000 | 1.000 |
+| seasonal naïve | 1.167 | 1.175 |
+
+Read this honestly. On **Monthly** the pipeline beats every individual method in
+its own roster, Theta included, by a margin that is real: paired per series,
+−0.047 ± 0.023 against Theta (t = −2.09), better on 183 of 300 series. On
+**Quarterly** it is a dead heat with Theta — +0.005 ± 0.017, better on 260 of
+500 — which means that on short quarterly histories the whole apparatus buys
+nothing over simply running Theta. That is the clearest remaining weakness and
+it is stated here rather than averaged away.
+
+One caveat on comparability: Naive2 is recomputed on each sample, so these
+figures are not directly comparable to published full-corpus leaderboard
+numbers.
+
+**What this is not.** The M4 and M5 state of the art — ES-RNN, FFORMA — are
+meta-learners trained across the entire competition corpus, which learn which
+method to trust for which kind of series from tens of thousands of examples.
+Forecast Studio's global model learns only from the panel you upload. Closing
+that gap means shipping weights distilled from a large corpus, which is a
+different kind of artefact from a single file that sees only your data.
+
+### How combination-over-selection was arrived at
+
+Scored against M4 for the first time, the pipeline came in **15% worse than
+Naive2** on one sample while its own Theta component was 2% better. Per-series
+diagnosis over 700 series found:
+
+- the roster was fine — the best available candidate averaged MASE **0.71**
+  where the pipeline delivered **1.31**;
+- the median case was fine — it beat Theta on roughly half the series;
+- the entire aggregate loss came from about **6% of series** where
+  cross-validation picked a trend-extrapolating model that then overshot
+  (MASE 6.30 against Theta's 1.10 on one series). Fifteen series out of 250
+  accounted for 124% of the gap.
+
+Two hypotheses were tested and rejected. The parsimony rule and the Box–Cox
+transform are both innocent — all four ablation variants sat within 0.02 MASE of
+each other. Clamping forecasts to the series' own historical travel does
+essentially nothing, because the failures are genuine directional errors rather
+than numerical runaways.
+
+What survived is that **selection itself was the defect**, and the fix is the
+M4 competition's own headline finding. The changes, each measured:
+
+| change | why |
+|---|---|
+| combination is the default output | every combination rule tested beat single-winner selection on every sample |
+| trimmed mean, not weighted mean | a weighted mean has breakdown point zero — one runaway member carries the result, which is precisely the observed failure |
+| a robust anchor forced into the pool | the top of a short-sample CV ranking is systematically biased towards trend extrapolation; Theta's halved drift is the counterweight |
+| intermittent demand exempted | Croston forecasts a rate, not a level; averaging it with methods that treat the zeros as observations is a category error |
+
+On the three development samples this moved OWA from 0.984 → 0.948, 0.850 →
+0.828 and 0.890 → 0.869.
+
+### Synthetic backtest
+
+`test/backtest.js` remains as a regression check, not as evidence of accuracy.
+It fits the pipeline on a training history and scores it against a tail it never
+saw, against three references fitted on exactly the same training data. Six
+worlds — quarterly infrastructure revenue, monthly retail, damped growth, a
+business cycle on top of seasonality, a near-random-walk price index and a slow
+linear trend — at 16 replications each:
 
 | | MASE |
 |---|---|
-| **Forecast Studio** | **1.135** |
+| **Forecast Studio** | **1.119** |
 | seasonal naïve benchmark | 1.627 |
 
-30% better than the benchmark. Paired per replication, it is significantly
-better than auto-ARIMA alone (−0.222 ± 0.054, t = −4.1) and ahead of always
-using the best AICc-selected ETS (−0.037 ± 0.035) — which is the point of a
-selection layer: match or beat the best single method without knowing in advance
-which one it will be.
+Paired per replication, significantly better than auto-ARIMA alone
+(−0.238 ± 0.054, t = −4.4) and than always using the best AICc-selected ETS
+(−0.053 ± 0.023, t = −2.31) — which is the point of the layer: match or beat the
+best single method without knowing in advance which one it will be.
 
-Interval coverage across the same runs: **80.9% for the nominal 80% band, 93.2%
-for the nominal 95% band.** Before calibration these were 77.1% and 91.3%.
+Interval coverage across the same runs: **83.6% for the nominal 80% band, 94.9%
+for the nominal 95% band** — calibration only ever widens, so erring wide is the
+intended behaviour.
 
 ### Why there is no neural model in the roster
 
