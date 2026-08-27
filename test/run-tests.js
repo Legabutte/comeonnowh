@@ -8,11 +8,13 @@ require('../src/js/10-xlsx.js');
 require('../src/js/20-data.js');
 require('../src/js/30-stats.js');
 require('../src/js/40-models.js');
+require('../src/js/45-hierarchy.js');
 require('../src/js/50-select.js');
 require('../src/js/60-insights.js');
 
 const N = globalThis.NUM, ST = globalThis.STATS, MD = globalThis.MODELS,
-  SEL = globalThis.SELECT, DATA = globalThis.DATA, INS = globalThis.INSIGHTS;
+  SEL = globalThis.SELECT, DATA = globalThis.DATA, INS = globalThis.INSIGHTS,
+  HIER = globalThis.HIER;
 
 let pass = 0, fail = 0;
 const failures = [];
@@ -378,14 +380,52 @@ function mkSeasonal(nn, m, level, slope, amp, noise) {
   ok(auto.order.p + auto.order.q <= 4, 'auto ARIMA keeps the order small', auto.spec);
 }
 
-// Theta
+// Theta — classic fixes theta at 2, the optimised form estimates it
 {
   const lin = []; for (let i = 0; i < 60; i++) lin.push(50 + 1.2 * i + gauss());
-  const th = MD.fitTheta(lin, 1);
-  ok(th, 'Theta fits');
-  const f = th.forecast(6).mean;
-  ok(f[5] > f[0], 'Theta extrapolates an upward drift');
-  close((f[5] - f[0]) / 5, 0.6, 0.45, 'Theta drift is about half the OLS slope');
+  const classic = MD.fitTheta(lin, 1, { optimised: false });
+  const opt = MD.fitTheta(lin, 1);
+  ok(classic && opt, 'both Theta variants fit');
+  const fc = classic.forecast(8).mean, fo = opt.forecast(8).mean;
+  ok(fc[7] > fc[0] && fo[7] > fo[0], 'Theta extrapolates an upward drift');
+  close((fc[7] - fc[0]) / 7, 0.6, 0.45, 'classic Theta drifts at about half the OLS slope');
+  // The whole point of optimising theta: the drift is no longer pinned to half.
+  const truth = [];
+  for (let i = 60; i < 68; i++) truth.push(50 + 1.2 * i);
+  const errC = N.mean(fc.map((v, i) => Math.abs(v - truth[i])));
+  const errO = N.mean(fo.map((v, i) => Math.abs(v - truth[i])));
+  ok(errO < errC, 'optimised Theta tracks a clean trend better than classic',
+    'optimised ' + errO.toFixed(2) + ' vs classic ' + errC.toFixed(2));
+  ok(opt.spec === 'Theta(opt)' && classic.spec === 'Theta', 'the two variants are labelled distinctly');
+}
+
+// Bagged ETS
+{
+  const m = 12;
+  const by = mkSeasonal(72, m, 900, 1.2, 90, 12);
+  const bag = MD.fitBaggedETS(by, m, { nSim: 12 });
+  ok(bag, 'bagged ETS fits');
+  if (bag) {
+    const f = bag.forecast(12);
+    ok(f.mean.every(isFinite), 'bagged forecasts are finite');
+    ok(f.sd.every((v) => v > 0) && f.sd[11] >= f.sd[0], 'bagged intervals widen with horizon');
+    ok(/Bagged/.test(bag.spec), 'bagged model is labelled');
+  }
+}
+
+// Combination weights
+{
+  // Two members: one accurate, one poor. Optimal weighting must favour the good one,
+  // and the shrunk default must sit between optimal and equal.
+  const good = [], bad = [];
+  for (let i = 0; i < 40; i++) { good.push(gauss() * 0.5); bad.push(gauss() * 4); }
+  const eq = SEL.combinationWeights([good, bad], 'equal');
+  const opt = SEL.combinationWeights([good, bad], 'optimal');
+  const shr = SEL.combinationWeights([good, bad]);
+  close(eq[0], 0.5, 1e-9, 'equal weighting is equal');
+  ok(opt[0] > 0.8, 'optimal weighting favours the accurate member', opt.map((v) => v.toFixed(2)).join(','));
+  ok(shr[0] > eq[0] && shr[0] < opt[0], 'the default shrinks optimal towards equal', shr[0].toFixed(3));
+  ok(Math.abs(N.sum(shr) - 1) < 1e-9 && shr.every((v) => v >= 0), 'weights form a valid simplex');
 }
 
 // Regression models
@@ -553,6 +593,121 @@ section('Seasonal period recovered from the values');
   ok(rate('weekly', 70, 7) >= 0.95, 'weekly period found in unlabelled values', (100 * rate('weekly', 70, 7)) + '%');
   ok(rate('none', 60, null) >= 0.80, 'no period invented for a trend with noise', (100 * rate('none', 60, null)) + '%');
   ok(ST.detectPeriod([1, 2, 3, 4, 5]) === null, 'too-short series returns nothing');
+}
+
+/* ------------------------------------------------- hierarchy & reconciliation */
+section('Hierarchical reconciliation');
+{
+  function stream(seed) {
+    const r = N.rng(seed);
+    return () => { let u = 0, v = 0; while (u === 0) u = r(); while (v === 0) v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+  }
+  const g = stream(4242);
+  const nP = 48, K = 4;
+  const base = [3000, 1800, 900, 2400], gr = [0.010, 0.016, 0.004, 0.008];
+  const segs = [[], [], [], []], tot = [];
+  for (let t = 0; t < nP; t++) {
+    let s = 0;
+    for (let k = 0; k < K; k++) { const v = base[k] * Math.pow(1 + gr[k], t) * (1 + 0.05 * g()); segs[k].push(v); s += v; }
+    tot.push(s);
+  }
+  const series = [{ id: 'T', name: 'Group', values: tot }]
+    .concat(segs.map((v, i) => ({ id: 'S' + i, name: 'Seg' + i, values: v })));
+
+  const det = HIER.detect(series);
+  ok(det && det.total.name === 'Group', 'the total is identified numerically, not by its name');
+  ok(det && det.children.length === 4, 'all four components attached to the total');
+  ok(det && det.exact, 'an exact total is reported as exact');
+
+  // Order must not matter, and a set with no total must not be forced into one.
+  const shuffled = [series[3], series[0], series[4], series[1], series[2]];
+  ok(HIER.detect(shuffled) && HIER.detect(shuffled).total.name === 'Group', 'detection is order-independent');
+  ok(HIER.detect(segs.map((v, i) => ({ id: 'x' + i, name: 'Seg' + i, values: v }))) === null,
+    'a set with no total is not forced into a hierarchy');
+
+  // Summing matrix
+  const S = HIER.summingMatrix(3);
+  ok(S.length === 4 && S[0].join(',') === '1,1,1' && S[1].join(',') === '1,0,0', 'summing matrix shape');
+
+  // Reconciliation must make the hierarchy add up, exactly.
+  const h = 6;
+  const rows = [[], [], [], [], []];
+  for (let t = 0; t < h; t++) {
+    let s = 0;
+    for (let k = 0; k < K; k++) { const v = base[k] * Math.pow(1 + gr[k], nP + t) * (1 + 0.04 * g()); rows[k + 1].push(v); s += v; }
+    rows[0].push(s * 1.03);            // deliberately incoherent total
+  }
+  const resid = [[], [], [], [], []];
+  for (let t = 0; t < nP; t++) {
+    resid[0].push(tot[t] * 0.02 * g());
+    for (let k = 0; k < K; k++) resid[k + 1].push(segs[k][t] * 0.05 * g());
+  }
+  ok(HIER.coherenceError(rows) > 0.02, 'the base forecasts really are incoherent',
+    (100 * HIER.coherenceError(rows)).toFixed(2) + '%');
+  ['ols', 'wls', 'mint'].forEach(function (meth) {
+    const rec = HIER.reconcile(rows, resid, meth);
+    ok(rec, meth + ' reconciliation returns a result');
+    ok(rec && HIER.coherenceError(rec.reconciled) < 1e-9,
+      meth + ' makes the components sum to the total',
+      rec ? String(HIER.coherenceError(rec.reconciled)) : 'none');
+  });
+  const mint = HIER.reconcile(rows, resid, 'mint');
+  ok(mint.method === 'mint' && mint.lambda >= 0 && mint.lambda <= 1,
+    'MinT reports a shrinkage intensity in [0,1]', String(mint.lambda));
+  // Reconciliation is a projection: applying it twice changes nothing further.
+  const twice = HIER.reconcile(mint.reconciled, resid, 'mint');
+  let drift = 0;
+  for (let i = 0; i < mint.reconciled.length; i++) {
+    for (let t = 0; t < h; t++) drift = Math.max(drift, Math.abs(twice.reconciled[i][t] - mint.reconciled[i][t]) / Math.abs(mint.reconciled[i][t]));
+  }
+  ok(drift < 1e-9, 'reconciliation is idempotent, as a projection must be', String(drift));
+  // Degenerate covariance must fall back rather than throw.
+  const flat = [[], [], [], [], []].map(() => N.rep(0, 20));
+  const fb = HIER.reconcile(rows, flat, 'mint');
+  ok(fb && HIER.coherenceError(fb.reconciled) < 1e-9, 'a degenerate covariance falls back safely');
+}
+
+/* --------------------------------------------------- multiple seasonality */
+section('Multiple seasonality');
+{
+  function stream(seed) {
+    const r = N.rng(seed);
+    return () => { let u = 0, v = 0; while (u === 0) u = r(); while (v === 0) v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+  }
+  const g = stream(515);
+  const wk = [1.12, 1.06, 1.00, 1.03, 1.18, 0.70, 0.60];
+  const n = 420, y = [];
+  for (let i = 0; i < n; i++) y.push(1000 + 0.5 * i + 1000 * (wk[i % 7] - 1) + 300 * Math.sin(2 * Math.PI * i / 30) + 25 * g());
+
+  const dec = ST.mstl(y, [7, 30]);
+  ok(dec && dec.periods.join(',') === '7,30', 'MSTL holds both periods');
+  ok(dec.strengths.every((v) => v > 0.5), 'both seasonal components are strong',
+    dec.strengths.map((v) => v.toFixed(2)).join(','));
+  let sumErr = 0;
+  for (let i = 0; i < n; i++) sumErr = Math.max(sumErr, Math.abs(dec.trend[i] + dec.seasonal[i] + dec.remainder[i] - y[i]));
+  ok(sumErr < 1e-8, 'MSTL components reconstruct the series', String(sumErr));
+
+  ok(ST.detectPeriods(y, 2).join(',') === '7,30', 'two distinct periods are found in the values');
+  // A nested pair cannot be separated, and must not be reported as two.
+  const nested = [];
+  for (let i = 0; i < n; i++) nested.push(1000 + 1000 * (wk[i % 7] - 1) + 300 * Math.sin(2 * Math.PI * i / 28) + 25 * g());
+  ok(ST.detectPeriods(nested, 2).length === 1, 'a nested pair (7 inside 28) is reported as one period');
+
+  const fit = MD.fitMSTL(y, [7, 30], 'ets');
+  ok(fit, 'MSTL + ETS fits');
+  if (fit) {
+    const f = fit.forecast(21);
+    ok(f.mean.every(isFinite), 'MSTL forecasts are finite');
+    // The weekly rhythm must survive into the forecast.
+    const byDow = [];
+    for (let d = 0; d < 7; d++) { const a = []; for (let i = d; i < 21; i += 7) a.push(f.mean[i]); byDow.push(N.mean(a)); }
+    const spread = (N.max(byDow) - N.min(byDow)) / N.mean(byDow);
+    ok(spread > 0.2, 'the weekly shape is carried into the forecast', (100 * spread).toFixed(1) + '%');
+  }
+  ok(MD.fitMSTL(y, [7], 'ets') === null, 'MSTL needs at least two usable periods');
+  ok(DATA.seasonalPeriodsFor({ unit: 'day' }, 800).join(',') === '7,365', 'daily data offers weekly and yearly');
+  ok(DATA.seasonalPeriodsFor({ unit: 'day' }, 200).join(',') === '7', 'a short daily history drops the yearly cycle');
+  ok(DATA.seasonalPeriodsFor({ unit: 'hour' }, 900).join(',') === '24,168', 'hourly data offers daily and weekly');
 }
 
 /* --------------------------------------------------------------- metrics */

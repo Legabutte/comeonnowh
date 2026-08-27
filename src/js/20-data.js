@@ -376,6 +376,27 @@
     return out;
   };
 
+  /**
+   * The seasonal periods a calendar frequency naturally carries, longest last.
+   * Daily data has a weekly rhythm and a yearly one; hourly data has a daily and
+   * a weekly one. Periods the history is too short to estimate are dropped.
+   */
+  DATA.seasonalPeriodsFor = function (freq, n) {
+    const table = {
+      hour: [24, 168],
+      day: [7, 365],
+      week: [52],
+      fortnight: [26],
+      month: [12],
+      quarter: [4],
+      half: [2],
+      year: [],
+      index: []
+    };
+    const list = table[freq && freq.unit] || [];
+    return list.filter((p) => p >= 2 && n >= 2 * p + 4);
+  };
+
   /* -------------------------------------------------- table interpretation */
 
   function trimGrid(grid) {

@@ -34,6 +34,8 @@
       showBands: true,
       showOutliers: true
     },
+    hierarchy: null,
+    reconciliation: null,
     tab: 'analysis',
     busy: false,
     error: null,
@@ -157,6 +159,14 @@
       const first = state.dataset.series.find((s) => !s.isTotal) || state.dataset.series[0];
       state.seriesId = first.id;
       state.settings.horizon = defaultHorizon();
+      state.hierarchy = null;
+      state.reconciliation = null;
+      try {
+        state.hierarchy = global.HIER ? HIER.detect(state.dataset.series.map(function (sr) {
+          const prep = DATA.prepareSeries(sr.values);
+          return { id: sr.id, name: sr.name, values: prep.values };
+        })) : null;
+      } catch (e) { state.hierarchy = null; }
       analyseActive();
       state.tab = 'analysis';
     } else {
@@ -276,10 +286,12 @@
     await new Promise((r) => setTimeout(r, 30));
     try {
       const levels = state.settings.levels.split(',').map(Number);
+      const multiPeriods = DATA.seasonalPeriodsFor(p.freq, p.values.length);
       state.run = await SELECT.run(p.values, p.m, {
         horizon: state.settings.horizon,
         levels: levels,
         transform: state.settings.transform,
+        periods: multiPeriods.length >= 2 ? multiPeriods : null,
         progress: function (info) {
           state.progress = info;
           const bar = $('#progress-bar'), lbl = $('#progress-text');
@@ -577,6 +589,12 @@
       { id: 'diagnostics', label: 'Diagnostics' },
       { id: 'data', label: 'Data' }
     ];
+    if (state.hierarchy) {
+      tabs.splice(3, 0, {
+        id: 'hierarchy', label: 'Hierarchy',
+        badge: state.hierarchy.children.length + 1
+      });
+    }
     let h = '<div class="tabs" role="tablist">';
     tabs.forEach(function (t) {
       h += '<button class="tab" role="tab" data-tab="' + t.id + '" aria-selected="' + (state.tab === t.id) + '">' +
@@ -594,6 +612,7 @@
     if (state.tab === 'analysis') body += renderAnalysisTab();
     else if (state.tab === 'forecast') body += renderForecastTab();
     else if (state.tab === 'models') body += renderModelsTab();
+    else if (state.tab === 'hierarchy') body += renderHierarchyTab();
     else if (state.tab === 'diagnostics') body += renderDiagnosticsTab();
     else body += renderDataTab();
     panel.innerHTML = body;
@@ -601,6 +620,7 @@
     if (state.tab === 'analysis') mountAnalysisCharts();
     else if (state.tab === 'forecast') mountForecastCharts();
     else if (state.tab === 'models') mountModelsCharts();
+    else if (state.tab === 'hierarchy') mountHierarchyCharts();
     else if (state.tab === 'diagnostics') mountDiagnosticsCharts();
     bindPanel();
   }
@@ -1055,6 +1075,201 @@
     }));
   }
 
+
+  /* ------------------------------------------------------- reconciliation */
+
+  /**
+   * Forecast every series in the hierarchy, then project the whole set onto the
+   * space where the segments add up to the total.
+   */
+  async function runReconciliation() {
+    const hier = state.hierarchy;
+    if (!hier || state.busy) return;
+    state.busy = true;
+    state.reconciliation = null;
+    state.tab = 'hierarchy';
+    state.progress = { pct: 0, message: 'Preparing…' };
+    render();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const order = [hier.total].concat(hier.children);
+    const levels = state.settings.levels.split(',').map(Number);
+    const horizon = state.settings.horizon;
+    const rows = [], residuals = [], runs = [], failed = [];
+
+    try {
+      for (let i = 0; i < order.length; i++) {
+        const entry = order[i];
+        const src = state.dataset.series.find((x) => x.id === entry.id);
+        const prep = DATA.prepareSeries(src.values);
+        const periods = DATA.seasonalPeriodsFor(frequencyMeta(), prep.values.length);
+        state.progress = {
+          pct: i / order.length,
+          message: 'Forecasting ' + entry.name + ' (' + (i + 1) + ' of ' + order.length + ')…'
+        };
+        const bar = $('#progress-bar'), lbl = $('#progress-text');
+        if (bar) bar.style.width = Math.round(100 * i / order.length) + '%';
+        if (lbl) lbl.textContent = state.progress.message;
+        await new Promise((r) => setTimeout(r, 0));
+
+        let run = null;
+        try {
+          run = await SELECT.run(prep.values, seasonalPeriod(), {
+            horizon: horizon, levels: levels, transform: state.settings.transform,
+            periods: periods.length >= 2 ? periods : null,
+            progress: function () {}
+          });
+        } catch (e) { run = null; }
+        if (!run) { failed.push(entry.name); rows.push(null); residuals.push(null); runs.push(null); continue; }
+        runs.push(run);
+        rows.push(run.forecast.mean.slice());
+        residuals.push(run.resid.slice(1).filter(isFinite));
+      }
+
+      if (rows.some((r) => !r)) throw new Error('Could not forecast: ' + failed.join(', '));
+      const before = HIER.coherenceError(rows);
+      const rec = HIER.reconcile(rows, residuals, 'mint');
+      if (!rec) throw new Error('Reconciliation could not be computed for this hierarchy.');
+      state.reconciliation = {
+        names: order.map((e) => e.name),
+        ids: order.map((e) => e.id),
+        base: rows, reconciled: rec.reconciled,
+        method: rec.method, lambda: rec.lambda, adjustments: rec.adjustments,
+        before: before, after: HIER.coherenceError(rec.reconciled),
+        runs: runs, horizon: horizon
+      };
+      state.error = null;
+    } catch (e) {
+      state.error = e.message || String(e);
+    }
+    state.busy = false;
+    render();
+  }
+
+  function renderHierarchyTab() {
+    const hier = state.hierarchy;
+    if (!hier) return '';
+    const p = preparedSeries();
+    let h = '';
+
+    if (state.busy) {
+      return '<div class="card"><div class="progress-wrap">' +
+        '<div class="progress-label"><span id="progress-text">' +
+        esc((state.progress && state.progress.message) || 'Working…') + '</span>' +
+        '<span class="muted small">every series is forecast independently first</span></div>' +
+        '<div class="progress-track"><div class="progress-bar" id="progress-bar" style="width:' +
+        Math.round(((state.progress && state.progress.pct) || 0) * 100) + '%"></div></div>' +
+        '</div></div>';
+    }
+
+    h += '<div class="card"><div class="card-head"><div class="card-head-text">' +
+      '<div class="card-title">A hierarchy was detected in this file</div>' +
+      '<div class="card-sub"><b>' + esc(hier.total.name) + '</b> is the sum of ' +
+      hier.children.length + ' component series' +
+      (hier.exact ? ' (exactly)' : ', to within ' + (100 * hier.fit).toFixed(2) + '%') +
+      ' across ' + hier.periods + ' periods</div></div></div>' +
+      '<div class="card-body"><p class="narrative">' +
+      'Forecast on their own, the components will not add up to the total: each is produced by a ' +
+      'different model against different noise. Reconciliation resolves that properly — every series ' +
+      'is still forecast on its own, and the whole set is then projected onto the space where the sums ' +
+      'hold, weighted by how reliable each forecast has proven out of sample. That is strictly better ' +
+      'than the two usual shortcuts: forecasting only the total and splitting it downwards throws away ' +
+      'what the components know, and summing the components ignores what the total knows.' +
+      '</p><div class="pill-row" style="margin-top:12px">' +
+      '<span class="badge badge--info"><span class="badge-dot"></span>' + esc(hier.total.name) + ' — total</span>' +
+      hier.children.map((c) => '<span class="badge badge--neutral">' + esc(c.name) + '</span>').join('') +
+      '</div>' +
+      '<button class="btn btn--primary btn--lg" id="btn-reconcile" style="margin-top:16px">' + ICON.play +
+      'Forecast all ' + (hier.children.length + 1) + ' series and reconcile</button>' +
+      '<div class="field-hint">Uses the current horizon (' + state.settings.horizon + ') and settings.</div>' +
+      '</div></div>';
+
+    const rec = state.reconciliation;
+    if (!rec) return h;
+
+    const future = DATA.futurePeriods(p.periods, rec.horizon, p.freq);
+    h += '<div class="stats" style="margin-bottom:18px">' +
+      stat('Coherence gap before', (100 * rec.before).toFixed(2) + '%', 'components vs. total',
+        rec.before > 0.005 ? 'is-warn' : '') +
+      stat('Coherence gap after', rec.after < 1e-6 ? '0.00%' : (100 * rec.after).toFixed(4) + '%',
+        'they now add up exactly', 'is-good') +
+      stat('Method', rec.method === 'mint' ? 'MinT (shrunk)' : rec.method.toUpperCase(),
+        rec.lambda != null ? 'shrinkage λ = ' + rec.lambda.toFixed(2) : '') +
+      stat('Series reconciled', String(rec.names.length)) +
+      '</div>';
+
+    h += '<div class="card"><div class="card-head"><div class="card-head-text">' +
+      '<div class="card-title">Reconciled forecasts</div>' +
+      '<div class="card-sub">Each series before and after, with the change reconciliation applied</div>' +
+      '</div><div class="card-actions"><button class="btn" id="btn-export-hier">' + ICON.download + 'CSV</button></div></div>' +
+      '<div class="card-body card-body--flush"><div class="table-wrap table-scroll"><table class="data"><thead><tr>' +
+      '<th>Series</th><th>Basis</th>' +
+      future.map((f) => '<th class="num">' + esc(f.label) + '</th>').join('') +
+      '</tr></thead><tbody>';
+    rec.names.forEach(function (nm, i) {
+      const isTotal = i === 0;
+      h += '<tr class="' + (isTotal ? 'is-winner' : '') + '"><td' + (isTotal ? '' : ' style="padding-left:26px"') + '>' +
+        (isTotal ? '<b>' + esc(nm) + '</b>' : esc(nm)) + '</td><td class="muted">independent</td>' +
+        rec.base[i].map((v) => '<td class="num muted">' + CH.fullFormat(v) + '</td>').join('') + '</tr>';
+      h += '<tr class="' + (isTotal ? 'is-winner' : '') + '"><td></td><td>reconciled</td>' +
+        rec.reconciled[i].map(function (v, t) {
+          const d = rec.base[i][t] !== 0 ? (v - rec.base[i][t]) / Math.abs(rec.base[i][t]) : 0;
+          const tone = Math.abs(d) > 0.02 ? ' style="color:var(--warning)"' : '';
+          return '<td class="num"' + tone + '>' + CH.fullFormat(v) + '</td>';
+        }).join('') + '</tr>';
+    });
+    // proof that it adds up
+    h += '<tr><td colspan="2" class="muted">components summed</td>' +
+      rec.reconciled[0].map(function (_, t) {
+        let sum = 0;
+        for (let i = 1; i < rec.reconciled.length; i++) sum += rec.reconciled[i][t];
+        return '<td class="num muted">' + CH.fullFormat(sum) + '</td>';
+      }).join('') + '</tr>';
+    h += '</tbody></table></div></div></div>';
+
+    h += '<div class="card"><div class="card-head"><div class="card-head-text">' +
+      '<div class="card-title">How much each series moved</div>' +
+      '<div class="card-sub">Average absolute adjustment made by reconciliation — a large move means that ' +
+      'series disagreed most with the rest of the hierarchy</div></div></div>' +
+      '<div class="card-body card-body--flush"><div id="chart-hier" style="padding:10px 8px"></div></div></div>';
+    return h;
+  }
+
+  function mountHierarchyCharts() {
+    const rec = state.reconciliation;
+    const host = $('#chart-hier');
+    if (!rec || !host) return;
+    state.charts.push(CH.ranking(host, {
+      items: rec.names.map(function (nm, i) {
+        return {
+          id: rec.ids[i], label: nm, value: 100 * rec.adjustments[i].mean,
+          highlight: i === 0,
+          detail: '<div class="tt-row"><span class="tt-key">Mean adjustment</span><span class="tt-val">' +
+            (100 * rec.adjustments[i].mean).toFixed(2) + '%</span></div>' +
+            '<div class="tt-row"><span class="tt-key">Largest</span><span class="tt-val">' +
+            (100 * rec.adjustments[i].max).toFixed(2) + '%</span></div>'
+        };
+      })
+    }));
+  }
+
+  function exportHierarchy() {
+    const rec = state.reconciliation, p = preparedSeries();
+    if (!rec || !p) return;
+    const future = DATA.futurePeriods(p.periods, rec.horizon, p.freq);
+    const rows = [['Series', 'Basis'].concat(future.map((f) => f.label))];
+    rec.names.forEach(function (nm, i) {
+      rows.push([nm, 'independent'].concat(rec.base[i]));
+      rows.push([nm, 'reconciled'].concat(rec.reconciled[i]));
+    });
+    rows.push([]);
+    rows.push(['Method', rec.method]);
+    if (rec.lambda != null) rows.push(['Shrinkage lambda', rec.lambda]);
+    rows.push(['Coherence gap before', rec.before]);
+    rows.push(['Coherence gap after', rec.after]);
+    download(slug(rec.names[0]) + '-reconciled.csv', rows);
+  }
+
   /* ----------------------------------------------------------- models */
 
   function renderModelsTab() {
@@ -1395,6 +1610,11 @@
     if (al) al.addEventListener('click', function () {
       state.headerRow = null; state.labelCols = null; state.tab = 'data'; interpretGrid();
     });
+
+    const rc = $('#btn-reconcile');
+    if (rc) rc.addEventListener('click', runReconciliation);
+    const eh = $('#btn-export-hier');
+    if (eh) eh.addEventListener('click', exportHierarchy);
 
     const ef = $('#btn-export-forecast');
     if (ef) ef.addEventListener('click', exportForecast);

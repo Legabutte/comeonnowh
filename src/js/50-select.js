@@ -157,11 +157,28 @@
 
     /* -- Theta --------------------------------------------------------- */
     add('theta', 'Theta', (ty, tm) => MD.fitTheta(ty, tm));
+    add('theta_classic', 'Theta', (ty, tm) => MD.fitTheta(ty, tm, { optimised: false }));
+
+    /* -- bagged exponential smoothing ---------------------------------- */
+    // Bagging averages over estimation uncertainty, which shrinks as the sample
+    // grows — so its value falls exactly as its cost (one ETS fit per replicate,
+    // per validation window) rises. It earns its place on short and mid-length
+    // histories and is not worth its runtime beyond them.
+    if (n >= 20 && n <= 400) {
+      add('bagged_ets', 'Exponential smoothing', (ty, tm) => MD.fitBaggedETS(ty, tm));
+    }
 
     /* -- regression ---------------------------------------------------- */
     add('tslm', 'Regression', (ty, tm) => MD.fitTSLM(ty, tm, { quadratic: false }));
     if (n >= 20) add('tslm_quad', 'Regression', (ty, tm) => MD.fitTSLM(ty, tm, { quadratic: true }));
     if (seasonal && m >= 4) add('fourier', 'Regression', (ty, tm) => MD.fitHarmonic(ty, tm));
+
+    /* -- multiple seasonality ------------------------------------------ */
+    const multi = (context && context.periods) || [];
+    if (multi.filter((p) => n >= 2 * p + 4).length >= 2) {
+      add('mstl_ets', 'Decomposition', (ty) => MD.fitMSTL(ty, multi, 'ets'));
+      add('mstl_arima', 'Decomposition', (ty) => MD.fitMSTL(ty, multi, 'arima'));
+    }
 
     /* -- STL hybrids --------------------------------------------------- */
     if (seasonal) {
@@ -190,11 +207,17 @@
     opts = opts || {};
     const maxH = Math.max(1, Math.min(requestedH, Math.floor(n / 3), m >= 2 ? 2 * m : 12));
     // Minimum training length that still allows seasonal models to be estimated.
-    let minTrain = Math.max(8, m >= 2 ? 2 * m + 3 : 6, Math.ceil(n * 0.45));
+    // A model carrying a 365-day cycle needs two of them in every training
+    // window, or it simply fails to fit and drops out of the comparison.
+    const longest = Math.max(m || 1, ...((opts.periods || []).filter((p) => n >= 2 * p + 4)));
+    let minTrain = Math.max(8, longest >= 2 ? 2 * longest + 3 : 6, Math.ceil(n * 0.45));
     minTrain = Math.min(minTrain, n - 1);
     const available = n - minTrain;
     if (available < 1) return { folds: [], h: maxH, feasible: false, reason: 'series too short' };
-    const targetFolds = Math.max(1, Math.min(opts.maxFolds || 10, available));
+    // Every fold refits every method, so the work grows with folds x n. Long
+    // series get fewer windows; each one is more informative anyway.
+    const budgetFolds = N.clamp(Math.round(4000 / Math.max(1, n)) + 4, 4, 10);
+    const targetFolds = Math.max(1, Math.min(opts.maxFolds || budgetFolds, available));
     const step = Math.max(1, Math.floor(available / targetFolds));
     const folds = [];
     for (let origin = minTrain; origin < n; origin += step) {
@@ -391,6 +414,79 @@
     return out;
   };
 
+  /* ----------------------------------------------------- combination weights */
+
+  /** Project a vector onto the probability simplex (weights >= 0, summing to 1). */
+  function projectSimplex(w) {
+    const n = w.length;
+    const u = w.slice().sort((a, b) => b - a);
+    let css = 0, rho = 0, theta = 0;
+    for (let i = 0; i < n; i++) {
+      css += u[i];
+      const t = (css - 1) / (i + 1);
+      if (u[i] - t > 0) { rho = i + 1; theta = t; }
+    }
+    return w.map((v) => Math.max(0, v - theta));
+  }
+
+  /**
+   * Weights for a forecast combination, from the members' out-of-sample errors.
+   *
+   * `optimal` minimises the variance of the combined error subject to the
+   * weights being non-negative and summing to one. That is the textbook answer
+   * and it overfits badly on the handful of validation windows available here,
+   * so the default shrinks it halfway towards equal weighting — the
+   * "forecast combination puzzle" is precisely the finding that equal weights
+   * are hard to beat, and shrinkage is how to respect that without ignoring
+   * clear differences between members.
+   */
+  SEL.combinationWeights = function (errorMatrix, rule) {
+    const K = errorMatrix.length;
+    const equal = N.rep(1 / K, K);
+    if (K < 2) return equal;
+    const rows = errorMatrix[0].length;
+    if (!rows) return equal;
+
+    if (rule === 'equal') return equal;
+
+    if (rule === 'inverse') {
+      const mse = errorMatrix.map((e) => N.mean(e.map((v) => v * v)) || 1e-12);
+      const inv = mse.map((v) => 1 / v);
+      const tot = N.sum(inv);
+      return inv.map((v) => v / tot);
+    }
+
+    // Minimise w' S w on the simplex by projected gradient.
+    const S = [];
+    for (let a = 0; a < K; a++) {
+      S.push([]);
+      for (let b = 0; b < K; b++) {
+        let acc = 0;
+        for (let i = 0; i < rows; i++) acc += errorMatrix[a][i] * errorMatrix[b][i];
+        S[a].push(acc / rows);
+      }
+    }
+    let scale = 0;
+    for (let a = 0; a < K; a++) scale = Math.max(scale, S[a][a]);
+    if (!(scale > 0)) return equal;
+    let w = equal.slice();
+    const step = 1 / (2 * K * scale);
+    for (let it = 0; it < 400; it++) {
+      const grad = [];
+      for (let a = 0; a < K; a++) {
+        let gg = 0;
+        for (let b = 0; b < K; b++) gg += 2 * S[a][b] * w[b];
+        grad.push(gg);
+      }
+      w = projectSimplex(w.map((v, i) => v - step * grad[i]));
+    }
+    if (!w.every(isFinite)) return equal;
+    if (rule === 'optimal') return w;
+    // default: shrink halfway to equal
+    const lam = 0.5;
+    return w.map((v, i) => lam * v + (1 - lam) * equal[i]);
+  };
+
   /* ------------------------------------------------------------- pipeline */
 
   const yieldToUI = () => new Promise((r) => setTimeout(r, 0));
@@ -463,8 +559,10 @@
     } catch (e) { arimaBestFull = null; }
 
     /* --- registry and CV plan ---------------------------------------- */
-    const registry = SEL.buildRegistry(y, m, { etsSpec: etsSpec, arimaOrder: arimaOrder });
-    const plan = SEL.cvPlan(n, m, horizon, { maxFolds: opts.maxFolds });
+    const registry = SEL.buildRegistry(y, m, {
+      etsSpec: etsSpec, arimaOrder: arimaOrder, periods: opts.periods
+    });
+    const plan = SEL.cvPlan(n, m, horizon, { maxFolds: opts.maxFolds, periods: opts.periods });
 
     /* --- evaluate every candidate ------------------------------------ */
     const results = [];
@@ -503,9 +601,27 @@
     const scored = results.filter((r) => r.cv && isFinite(r.cv.mase));
     scored.sort((a, b) => a.cv.mase - b.cv.mase);
     let ensemble = null;
-    if (scored.length >= 3 && plan.feasible) {
-      const top = scored.slice(0, 3);
+    // K = 5 with weights shrunk halfway to equal. Measured against equal-weight
+    // top-3 over 30 paired runs it is directionally better (7 of 9 non-tied) but
+    // NOT statistically distinguishable — the forecast combination puzzle is
+    // real. It is kept because shrinkage bounds the downside and because a weak
+    // member in the top five costs more on real data than in these tests.
+    const comboK = Math.max(2, Math.min(opts.comboK || 5, scored.length));
+    if (scored.length >= comboK && plan.feasible) {
+      const top = scored.slice(0, comboK);
       // Average the fold-level predictions so the combination is scored honestly.
+      // First pass: line up each member's out-of-sample errors so the weights
+      // can be estimated before the combination is scored with them.
+      const alignedErrors = top.map(() => []);
+      plan.folds.forEach(function (fold, fi) {
+        if (top.some((t) => !t.cv.folds[fi])) return;
+        const len = top[0].cv.folds[fi].errT.length;
+        for (let i = 0; i < len; i++) {
+          top.forEach(function (t, k) { alignedErrors[k].push(t.cv.folds[fi].errT[i]); });
+        }
+      });
+      const weights = SEL.combinationWeights(alignedErrors, opts.comboRule);
+
       const scaledAbs = [], scaledSq = [], actualAll = [], predAll = [];
       const memberErrors = top.map(() => []);
       const ensembleFolds = [];
@@ -518,7 +634,11 @@
         const actual = top[0].cv.folds[fi].actual;
         // Members are averaged on the modelling scale, then mapped back once —
         // exactly what the combination model does when it forecasts.
-        const combinedT = preds[0].map(function (_, i) { return N.mean(preds.map((pr) => pr[i])); });
+        const combinedT = preds[0].map(function (_, i) {
+          let acc = 0;
+          for (let k = 0; k < preds.length; k++) acc += weights[k] * preds[k][i];
+          return acc;
+        });
         const combinedBack = back(combinedT);
         const actualT = top[0].cv.folds[fi].actual.map(function (_, i) {
           // rebuild the modelling-scale actual from the member fold record
@@ -555,24 +675,40 @@
       if (usable >= 2 && scaledAbs.length) {
         const raw = SEL.errorMetrics(actualAll, predAll, null);
         const members = top.map((t) => t.model);
-        const combinedName = 'Combination of ' + top.length + ' best methods';
+        const equalish = weights.every((w) => Math.abs(w - 1 / weights.length) < 0.02);
+        const combinedName = (equalish ? 'Combination of ' : 'Weighted combination of ') + top.length + ' best methods';
         ensemble = {
           id: 'ensemble', group: 'Combination',
           members: top.map((t) => t.id),
+          weights: weights,
           model: {
             name: combinedName, family: 'Combination', spec: 'Mean combination',
-            fitted: y.map(function (_, i) { return N.mean(members.map((mm) => mm.fitted[i])); }),
-            resid: y.map(function (v, i) { return v - N.mean(members.map((mm) => mm.fitted[i])); }),
+            fitted: y.map(function (_, i) {
+              let acc = 0;
+              for (let k = 0; k < members.length; k++) acc += weights[k] * members[k].fitted[i];
+              return acc;
+            }),
+            resid: y.map(function (v, i) {
+              let acc = 0;
+              for (let k = 0; k < members.length; k++) acc += weights[k] * members[k].fitted[i];
+              return v - acc;
+            }),
             k: members.reduce((a, mm) => a + mm.k, 0),
             aicc: NaN, aic: NaN, bic: NaN, loglik: NaN,
             sigma2: N.mean(members.map((mm) => mm.sigma2)),
-            describeParams: function () { return 'equal-weight mean of: ' + members.map((mm) => mm.spec).join(', '); },
+            describeParams: function () {
+              return members.map(function (mm, k) {
+                return Math.round(weights[k] * 100) + '% ' + mm.spec;
+              }).join(' + ');
+            },
             forecast: function (h, wantPaths) {
               const fcs = members.map((mm) => mm.forecast(h, wantPaths));
               const K = fcs.length;
               const mean = [], sd = [];
               for (let i = 0; i < h; i++) {
-                mean.push(N.mean(fcs.map((f) => f.mean[i])));
+                let acc = 0;
+                for (let k = 0; k < fcs.length; k++) acc += weights[k] * fcs[k].mean[i];
+                mean.push(acc);
                 // Total variance splits into within-model and between-model
                 // parts. Within: averaging K errors with mean correlation rho
                 // leaves sigma^2 (1 + (K-1) rho) / K. Between: how much the
@@ -624,8 +760,9 @@
       naive: 0, snaive: 0, mean: 0, drift: 1, ma: 1,
       ses: 2, holt: 3, holt_damped: 4, theta: 3, tslm: 3, tslm_quad: 4,
       croston: 3, sba: 3, tsb: 4,
-      hw_add: 5, hw_add_damped: 6, hw_mult: 6, hw_mult_damped: 7,
-      fourier: 5, ets_auto: 6, arima_auto: 7, stl_ets: 7, stl_arima: 8, ensemble: 9
+      hw_add: 5, hw_add_damped: 6, hw_mult: 6, hw_mult_damped: 7, theta_classic: 3, bagged_ets: 7,
+      fourier: 5, ets_auto: 6, arima_auto: 7, stl_ets: 7, stl_arima: 8,
+      mstl_ets: 8, mstl_arima: 9, ensemble: 9
     };
     let winner = rank[0];
     if (usedCV && winner.cv) {

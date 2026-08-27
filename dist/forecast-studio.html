@@ -1833,6 +1833,27 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     return out;
   };
 
+  /**
+   * The seasonal periods a calendar frequency naturally carries, longest last.
+   * Daily data has a weekly rhythm and a yearly one; hourly data has a daily and
+   * a weekly one. Periods the history is too short to estimate are dropped.
+   */
+  DATA.seasonalPeriodsFor = function (freq, n) {
+    const table = {
+      hour: [24, 168],
+      day: [7, 365],
+      week: [52],
+      fortnight: [26],
+      month: [12],
+      quarter: [4],
+      half: [2],
+      year: [],
+      index: []
+    };
+    const list = table[freq && freq.unit] || [];
+    return list.filter((p) => p >= 2 && n >= 2 * p + 4);
+  };
+
   /* -------------------------------------------------- table interpretation */
 
   function trimGrid(grid) {
@@ -2367,11 +2388,34 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
    * @param {Array} rw optional robustness weights
    * @param {Array} at evaluation abscissae (defaults to 0..n-1)
    */
-  ST.loess = function (y, q, degree, rw, at) {
+  ST.loess = function (y, q, degree, rw, at, jump) {
     const n = y.length;
     degree = degree == null ? 1 : degree;
     q = Math.max(degree + 1, Math.min(Math.round(q), n));
     at = at || N.range(0, n);
+
+    // Cleveland's jump: with a wide window the fit barely moves between
+    // neighbouring points, so evaluate on a coarse grid and interpolate
+    // between. A span of 500 over 1000 points costs O(n·q) per call otherwise,
+    // which is what made long daily series take tens of seconds.
+    if (jump == null) jump = Math.max(1, Math.floor(q / 10));
+    if (jump > 1 && at.length > 4 * jump) {
+      const grid = [];
+      for (let i = 0; i < at.length; i += jump) grid.push(at[i]);
+      if (grid[grid.length - 1] !== at[at.length - 1]) grid.push(at[at.length - 1]);
+      const fitted = ST.loess(y, q, degree, rw, grid, 1);
+      const res = new Array(at.length);
+      let gi = 0;
+      for (let i = 0; i < at.length; i++) {
+        while (gi < grid.length - 2 && grid[gi + 1] < at[i]) gi++;
+        const x0 = grid[gi], x1 = grid[gi + 1];
+        if (x1 == null || x1 === x0) { res[i] = fitted[gi]; continue; }
+        const t = (at[i] - x0) / (x1 - x0);
+        res[i] = fitted[gi] + t * (fitted[gi + 1] - fitted[gi]);
+      }
+      return res;
+    }
+
     const out = [];
     for (let idx = 0; idx < at.length; idx++) {
       const x0 = at[idx];
@@ -2556,6 +2600,90 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     if (multiplicative) { const mu = N.mean(idx); if (mu > 0) for (let s = 0; s < m; s++) idx[s] /= mu; }
     else { const mu = N.mean(idx); for (let s = 0; s < m; s++) idx[s] -= mu; }
     return { trend: trend, indices: idx, multiplicative: !!multiplicative };
+  };
+
+  /* ------------------------------------------------- multiple seasonality */
+
+  /**
+   * Multiple seasonal-trend decomposition by loess (MSTL).
+   *
+   * Daily data usually carries a weekly rhythm and a yearly one at the same
+   * time; hourly data carries a daily and a weekly one. A single STL can only
+   * hold one, so each component is extracted in turn against the series with the
+   * other components already removed, and the whole thing is iterated.
+   *
+   * @param {Array<number>} y
+   * @param {Array<number>} periods ascending seasonal periods
+   * @returns {{trend, seasonals:Array<Array>, seasonal, remainder, periods, strengths}}
+   */
+  ST.mstl = function (y, periods, opts) {
+    opts = opts || {};
+    const n = y.length;
+    const usable = (periods || []).filter((p) => p >= 2 && n >= 2 * p + 4)
+      .slice().sort((a, b) => a - b);
+    if (!usable.length) return null;
+
+    const seasonals = usable.map(() => N.rep(0, n));
+    let trend = N.rep(0, n);
+    const iterations = opts.iterations || 2;
+
+    for (let it = 0; it < iterations; it++) {
+      for (let k = 0; k < usable.length; k++) {
+        // Remove every other seasonal component, then read this one off.
+        const partial = y.map(function (v, i) {
+          let acc = v;
+          for (let j = 0; j < usable.length; j++) if (j !== k) acc -= seasonals[j][i];
+          return acc;
+        });
+        const dec = ST.stl(partial, usable[k], { robust: opts.robust, outer: opts.robust ? 3 : 0 });
+        if (!dec) continue;
+        seasonals[k] = dec.seasonal.slice();
+        trend = dec.trend.slice();
+      }
+    }
+
+    const seasonal = N.rep(0, n).map(function (_, i) {
+      let acc = 0;
+      for (let k = 0; k < usable.length; k++) acc += seasonals[k][i];
+      return acc;
+    });
+    const remainder = y.map((v, i) => v - trend[i] - seasonal[i]);
+    const strengths = seasonals.map(function (sc) {
+      return strength(remainder, remainder.map((r, i) => r + sc[i]));
+    });
+    return {
+      trend: trend, seasonals: seasonals, seasonal: seasonal, remainder: remainder,
+      periods: usable, strengths: strengths,
+      trendStrength: strength(remainder, remainder.map((r, i) => r + trend[i]))
+    };
+  };
+
+  /**
+   * Find up to `maxCount` seasonal periods in the values, strongest first.
+   * Each accepted period is removed before looking for the next, so a weekly
+   * rhythm does not mask a yearly one.
+   */
+  ST.detectPeriods = function (y, maxCount, opts) {
+    maxCount = maxCount || 2;
+    const found = [];
+    let work = y.slice();
+    for (let i = 0; i < maxCount; i++) {
+      const d = ST.detectPeriod(work, opts);
+      if (!d) break;
+      if (found.indexOf(d.m) >= 0) break;
+      // A period that is a multiple of one already found can represent it
+      // entirely (168 contains 24, 28 contains 7), so the longer cycle absorbs
+      // the shorter and the pair is not independently identifiable. Only take a
+      // second period that is genuinely distinct.
+      if (found.length && found.some((f) => d.m % f === 0 || f % d.m === 0)) break;
+      found.push(d.m);
+      if (i + 1 >= maxCount) break;
+      // Strip the component just found before searching again.
+      const dec = ST.stl(work, d.m);
+      if (!dec) break;
+      work = work.map((v, k) => v - dec.seasonal[k]);
+    }
+    return found.sort((a, b) => a - b);
   };
 
   /* ------------------------------------------------- seasonal period search */
@@ -3182,7 +3310,10 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       return init0.b;
     });
 
-    const res = N.optimizeBounded(objective, start, lower, upper, { maxIter: opts.maxIter || 260 * names.length });
+    // The simplex converges well before the nominal cap; on long series the
+    // cap alone dominates the runtime, so it is scaled by length.
+    const iterBudget = opts.maxIter || Math.round(N.clamp(60000 / n, 90, 260) * names.length);
+    const res = N.optimizeBounded(objective, start, lower, upper, { maxIter: iterBudget });
     const u = unpack(res.x);
     const run = etsRun(y, m, model, u.par, u.init);
     if (!run.ok) return null;
@@ -3561,37 +3692,58 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     const lin = N.ols(X, Y);
     if (!lin) return null;
     const a = lin.beta[0], b = lin.beta[1];
-    // theta = 2 line
-    const theta2 = adj.map((v, t) => 2 * v - (a + b * (t + 1)));
-    // SES on the theta-2 line
-    const ses = fitSES(theta2);
-    if (!ses) return null;
+    // The theta decomposition writes the series as a weighted blend of the
+    // linear "theta = 0" line and a "theta" line:
+    //     y = (1/theta)·Z^theta + (1 - 1/theta)·(a + b·t)
+    // Classic Theta fixes theta at 2. Estimating it alongside alpha is the
+    // Optimised Theta Method (Fiorucci et al.), which generalises the drift the
+    // method applies instead of assuming it is exactly half the OLS slope.
+    const optimise = opts.optimised !== false;
+    function runTheta(theta, alpha) {
+      const line = (t) => a + b * (t + 1);
+      const zt = adj.map((v, t) => theta * v - (theta - 1) * line(t));
+      const se = fitSES(zt, alpha);
+      if (!se) return null;
+      const fitted = adj.map((v, t) => se.fitted[t] / theta + (1 - 1 / theta) * line(t));
+      let sse = 0;
+      for (let t = 1; t < n; t++) { const e = adj[t] - fitted[t]; sse += e * e; }
+      return { theta: theta, ses: se, fitted: fitted, sse: sse };
+    }
 
-    const fittedAdj = adj.map(function (v, t) {
-      const l0 = 0.5 * (a + b * (t + 1));
-      return l0 + 0.5 * ses.fitted[t];
-    });
+    let best = null;
+    if (optimise) {
+      const res = N.optimizeBounded(function (v) {
+        const r = runTheta(v[0], v[1]);
+        return r ? r.sse : 1e12;
+      }, [2, 0.3], [1.0, 0.02], [8, 0.98], { maxIter: 260 });
+      best = runTheta(res.x[0], res.x[1]);
+    }
+    if (!best) best = runTheta(2, null);
+    if (!best) return null;
+    const theta = best.theta;
+    const ses = best.ses;
+    const fittedAdj = best.fitted;
     const fitted = fittedAdj.map((v, i) => (seasIdx ? (multiplicative ? v * seasIdx[i % m] : v + seasIdx[i % m]) : v));
     const resid = y.map((v, i) => v - fitted[i]);
     const eff = resid.slice(1);
     const sse = N.sum(eff.map((e) => e * e));
     const sigma2 = sse / Math.max(1, eff.length - 2);
-    const ic = infoCriteria(gaussianLogLik(sse, eff.length), 4, eff.length);
+    const ic = infoCriteria(gaussianLogLik(sse, eff.length), optimise ? 5 : 4, eff.length);
     const alpha = ses.alpha;
 
     return Object.assign({
-      name: 'Theta method', family: 'Theta', spec: 'Theta',
+      name: optimise ? 'Optimised Theta method' : 'Theta method',
+      family: 'Theta', spec: optimise ? 'Theta(opt)' : 'Theta',
       fitted: fitted, resid: resid, sigma2: sigma2,
       describeParams: function () {
-        return 'α=' + N.round(alpha, 3) + ', drift=' + N.round(b / 2, 4) +
+        return 'α=' + N.round(alpha, 3) + ', θ=' + N.round(theta, 3) +
+          ', drift=' + N.round(b * (1 - 1 / theta), 4) +
           (seasIdx ? ', seasonally adjusted (' + (multiplicative ? 'multiplicative' : 'additive') + ')' : '');
       },
       forecast: function (h) {
         const mean = [], sd = [];
         for (let i = 1; i <= h; i++) {
-          const linePart = a + b * (n + i);
-          const sesPart = ses.level;
-          let v = 0.5 * linePart + 0.5 * sesPart;
+          let v = ses.level / theta + (1 - 1 / theta) * (a + b * (n + i));
           if (seasIdx) v = multiplicative ? v * seasIdx[(n + i - 1) % m] : v + seasIdx[(n + i - 1) % m];
           mean.push(v);
           sd.push(Math.sqrt(sigma2 * (1 + (i - 1) * alpha * alpha)));
@@ -3626,6 +3778,105 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     return { alpha: alpha, fitted: r.fitted, level: r.level, sse: r.sse };
   }
   M.fitSESRaw = fitSES;
+
+  /* =====================================================================
+   * Bagged exponential smoothing
+   * ===================================================================*/
+
+  /**
+   * Moving-block bootstrap: resample contiguous runs so short-range structure
+   * in the remainder survives the resampling.
+   */
+  function movingBlockBootstrap(x, blockSize, rand) {
+    const n = x.length;
+    const out = [];
+    const nBlocks = Math.ceil(n / blockSize);
+    for (let b = 0; b < nBlocks; b++) {
+      const start = Math.floor(rand() * Math.max(1, n - blockSize + 1));
+      for (let i = 0; i < blockSize && out.length < n; i++) out.push(x[start + i]);
+    }
+    return out;
+  }
+
+  /**
+   * Bagged ETS (Bergmeir, Hyndman & Benítez).
+   *
+   * A single fitted model commits to one estimate of the level, trend and
+   * seasonal shape. Bootstrapping the series — Box-Cox, STL, then a moving-block
+   * resample of the remainder — and averaging an ETS forecast across the
+   * replicates averages over that estimation uncertainty, which is a measurable
+   * accuracy gain rather than a smoothing trick.
+   *
+   * The specification is chosen once on the original series and only the
+   * parameters are re-estimated per replicate, which keeps it affordable.
+   */
+  M.fitBaggedETS = function (y, m, opts) {
+    opts = opts || {};
+    const n = y.length;
+    // Each replicate is a full ETS fit, so the count is traded against the
+    // length of the series to keep the total work roughly constant.
+    const nSim = opts.nSim || N.clamp(Math.round(2400 / n), 8, 24);
+    if (n < 12) return null;
+
+    // Pick the specification once, on the data as given.
+    let spec = null, base = null;
+    M.etsCandidates(y, m, N.min(y) > 0).forEach(function (c) {
+      const f = M.fitETSModel(y, m, c);
+      if (f && isFinite(f.aicc) && (!base || f.aicc < base.aicc)) { base = f; spec = c; }
+    });
+    if (!base) return null;
+
+    const positive = N.min(y) > 0;
+    const g = positive ? ST.guerrero(y, m) : null;
+    const lambda = g && g.lambda > -0.5 && g.lambda < 1.6 ? g.lambda : null;
+    const work = lambda !== null ? ST.boxCox(y, lambda) : y.slice();
+
+    const dec = (m >= 2 && n >= 2 * m + 4)
+      ? ST.stl(work, m, { robust: true, outer: 3 })
+      : { trend: ST.loess(work, Math.max(7, Math.round(n * 0.5)), 1), seasonal: N.rep(0, n) };
+    const remainder = work.map((v, i) => v - dec.trend[i] - dec.seasonal[i]);
+    const blockSize = Math.max(3, Math.min(m >= 2 ? 2 * m : 8, Math.floor(n / 3)));
+
+    const rand = N.rng(0x5eed1);
+    const members = [];
+    for (let b = 0; b < nSim; b++) {
+      const boot = movingBlockBootstrap(remainder, blockSize, rand);
+      let series = dec.trend.map((t, i) => t + dec.seasonal[i] + boot[i]);
+      if (lambda !== null) series = ST.invBoxCox(series, lambda);
+      if (!series.every(isFinite)) continue;
+      if ((spec.error === 'M' || spec.season === 'M') && N.min(series) <= 0) continue;
+      let f = null;
+      try { f = M.fitETSModel(series, m, spec, { maxIter: 120 }); } catch (e) { f = null; }
+      if (f) members.push(f);
+    }
+    if (members.length < 4) return null;
+
+    const label = 'Bagged ETS (' + members.length + ' replicates)';
+    return Object.assign({
+      name: label, family: 'Exponential smoothing', spec: 'Bagged ' + base.spec,
+      fitted: base.fitted, resid: base.resid, sigma2: base.sigma2,
+      describeParams: function () {
+        return members.length + ' bootstrap replicates of ' + base.spec +
+          (lambda !== null ? ', Box–Cox λ=' + N.round(lambda, 2) : '') +
+          ', block size ' + blockSize;
+      },
+      forecast: function (h) {
+        const all = members.map((f) => f.forecast(h).mean);
+        const mean = [], sd = [];
+        const baseFc = base.forecast(h, false);
+        for (let i = 0; i < h; i++) {
+          const col = all.map((a) => a[i]).filter(isFinite);
+          mean.push(col.length ? N.mean(col) : baseFc.mean[i]);
+          // Estimation spread across replicates, on top of the base model's own
+          // one-step uncertainty scaled the way that model scales it.
+          const spread = col.length > 2 ? N.variance(col) : 0;
+          const own = base.sigma2 * (i + 1);
+          sd.push(Math.sqrt(Math.max(1e-12, own + spread)));
+        }
+        return analytic(mean, sd);
+      }
+    }, M.infoCriteria(base.loglik, base.k, n));
+  };
 
   /* =====================================================================
    * Regression models
@@ -3784,6 +4035,74 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
   };
 
   /* =====================================================================
+   * Multiple seasonality
+   * ===================================================================*/
+
+  /**
+   * MSTL decomposition, a non-seasonal model on the adjusted series, then every
+   * seasonal component added back from its own last cycle.
+   *
+   * This is the only route in the roster that can hold two rhythms at once —
+   * a weekly shape and a yearly one in daily data, or a daily and a weekly shape
+   * in hourly data. A single-period method has to discard one of them.
+   */
+  M.fitMSTL = function (y, periods, inner, opts) {
+    opts = opts || {};
+    const n = y.length;
+    const usable = (periods || []).filter((p) => p >= 2 && n >= 2 * p + 4);
+    if (usable.length < 2) return null;
+    const dec = ST.mstl(y, usable, { robust: true });
+    if (!dec) return null;
+
+    const adj = y.map((v, i) => v - dec.seasonal[i]);
+    let core;
+    if (inner === 'arima') {
+      core = M.autoArima(adj, 1, Object.assign({ seasonal: false }, opts));
+    } else {
+      let bestInner = null;
+      [{ error: 'A', trend: 'N', damped: false, season: 'N' },
+        { error: 'A', trend: 'A', damped: false, season: 'N' },
+        { error: 'A', trend: 'A', damped: true, season: 'N' }].forEach(function (c) {
+        const f = M.fitETSModel(adj, 1, c, opts);
+        if (f && (!bestInner || f.aicc < bestInner.aicc)) bestInner = f;
+      });
+      core = bestInner;
+    }
+    if (!core) return null;
+
+    const fitted = core.fitted.map((v, i) => v + dec.seasonal[i]);
+    const resid = y.map((v, i) => v - fitted[i]);
+    const sse = N.sum(resid.map((e) => e * e));
+    const kExtra = usable.reduce((a, p) => a + (p - 1), 0);
+    const ic = M.infoCriteria(gaussianLogLik(sse, n), core.k + kExtra, n);
+    const label = 'MSTL + ' + (inner === 'arima' ? 'ARIMA' : 'ETS') + ' [' + usable.join(', ') + ']';
+
+    return Object.assign({
+      name: 'Multiple seasonality — ' + label, family: 'Decomposition', spec: label,
+      fitted: fitted, resid: resid, sigma2: sse / Math.max(1, n - core.k),
+      describeParams: function () {
+        return usable.map(function (p, k) {
+          return 'period ' + p + ' strength ' + N.round(dec.strengths[k], 2);
+        }).join(', ') + '; inner model ' + core.spec;
+      },
+      forecast: function (h) {
+        const f = core.forecast(h);
+        const mean = [], sd = [];
+        for (let i = 0; i < h; i++) {
+          let seas = 0;
+          for (let k = 0; k < usable.length; k++) {
+            const p = usable[k];
+            seas += dec.seasonals[k][n - p + (i % p)];
+          }
+          mean.push(f.mean[i] + seas);
+          sd.push(f.sd ? f.sd[i] : Math.sqrt(sse / n * (i + 1)));
+        }
+        return analytic(mean, sd);
+      }
+    }, ic);
+  };
+
+  /* =====================================================================
    * Intermittent demand
    * ===================================================================*/
 
@@ -3882,6 +4201,267 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
   }
 
   global.MODELS = M;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+/* ===== 45-hierarchy.js ===== */
+/* ============================================================================
+ * Forecast Studio — Hierarchical reconciliation
+ *
+ * Segment forecasts produced independently do not add up to the group forecast,
+ * because each was made by a different model against different noise. Anyone
+ * presenting divisional numbers alongside a group number has to resolve that,
+ * and the wrong resolutions are common: forecasting only the total and
+ * apportioning it downwards throws away everything the segments know, while
+ * forecasting only the segments and summing them ignores what the total knows.
+ *
+ * Reconciliation does it properly. Every series is forecast on its own, and the
+ * whole set is then projected onto the space where the sums hold, weighted by
+ * how reliable each base forecast has proven. MinT (Wickramasuriya, Athanasopoulos
+ * & Hyndman) is the minimum-variance version of that projection and is what this
+ * implements, with OLS and variance-weighted forms available as fallbacks.
+ * ==========================================================================*/
+(function (global) {
+  'use strict';
+
+  const N = global.NUM;
+  const H = {};
+
+  /* --------------------------------------------------------- small matrices */
+
+  function zeros(r, c) { const m = []; for (let i = 0; i < r; i++) m.push(new Array(c).fill(0)); return m; }
+
+  function matMul(A, B) {
+    const n = A.length, k = B.length, p = B[0].length;
+    const C = zeros(n, p);
+    for (let i = 0; i < n; i++) {
+      for (let t = 0; t < k; t++) {
+        const a = A[i][t];
+        if (a === 0) continue;
+        for (let j = 0; j < p; j++) C[i][j] += a * B[t][j];
+      }
+    }
+    return C;
+  }
+  function transpose(A) {
+    const T = zeros(A[0].length, A.length);
+    for (let i = 0; i < A.length; i++) for (let j = 0; j < A[0].length; j++) T[j][i] = A[i][j];
+    return T;
+  }
+  /** Inverse by solving against each identity column; null when singular. */
+  function inverse(A) {
+    const n = A.length;
+    const inv = zeros(n, n);
+    for (let j = 0; j < n; j++) {
+      const e = new Array(n).fill(0); e[j] = 1;
+      const col = N.solve(A.map((r) => r.slice()), e);
+      if (!col || !col.every(isFinite)) return null;
+      for (let i = 0; i < n; i++) inv[i][j] = col[i];
+    }
+    return inv;
+  }
+  H.matMul = matMul; H.transpose = transpose; H.inverse = inverse;
+
+  /* ---------------------------------------------------------- structure */
+
+  /**
+   * Find aggregation relationships among the loaded series by checking, for
+   * each candidate, whether it matches the sum of the others closely enough to
+   * be their total. Names are a hint, never the evidence.
+   *
+   * @param {Array<{id,name,values}>} series
+   * @param {number} [tol] relative tolerance (default 1%)
+   * @returns {{total, children, fit, exact}|null}
+   */
+  H.detect = function (series, tol) {
+    tol = tol == null ? 0.01 : tol;
+    if (!series || series.length < 3) return null;
+
+    // Only periods where every series reports can be compared.
+    const nPer = Math.max.apply(null, series.map((s) => s.values.length));
+    const idx = [];
+    for (let t = 0; t < nPer; t++) {
+      if (series.every((s) => typeof s.values[t] === 'number' && isFinite(s.values[t]))) idx.push(t);
+    }
+    if (idx.length < 4) return null;
+
+    let best = null;
+    for (let c = 0; c < series.length; c++) {
+      const others = series.map((_, i) => i).filter((i) => i !== c);
+      if (others.length < 2) continue;
+      let num = 0, den = 0;
+      for (let k = 0; k < idx.length; k++) {
+        const t = idx[k];
+        let sum = 0;
+        for (let j = 0; j < others.length; j++) sum += series[others[j]].values[t];
+        const v = series[c].values[t];
+        num += Math.abs(v - sum);
+        den += Math.abs(v);
+      }
+      if (!(den > 0)) continue;
+      const rel = num / den;
+      if (!best || rel < best.rel) best = { total: c, children: others, rel: rel };
+    }
+    if (!best || best.rel > tol) return null;
+    return {
+      total: series[best.total],
+      totalIndex: best.total,
+      children: best.children.map((i) => series[i]),
+      childIndices: best.children,
+      fit: best.rel,
+      exact: best.rel < 1e-9,
+      periods: idx.length
+    };
+  };
+
+  /** Summing matrix for a single-total hierarchy: total row above the identity. */
+  H.summingMatrix = function (k) {
+    const S = zeros(k + 1, k);
+    for (let j = 0; j < k; j++) S[0][j] = 1;
+    for (let i = 0; i < k; i++) S[i + 1][i] = 1;
+    return S;
+  };
+
+  /* ------------------------------------------------------- error covariance */
+
+  /**
+   * Covariance of the base forecast errors, shrunk towards its diagonal.
+   *
+   * The full sample covariance across series is badly estimated from the number
+   * of residuals a business history provides, and inverting a badly estimated
+   * covariance is what makes MinT unstable in practice. Shrinking towards the
+   * diagonal (Schäfer–Strimmer) is the standard remedy, and the intensity is
+   * estimated rather than assumed.
+   */
+  H.shrunkCovariance = function (residuals) {
+    const m = residuals.length;
+    const n = Math.min.apply(null, residuals.map((r) => r.length));
+    if (n < 3) return null;
+    const R = residuals.map((r) => r.slice(r.length - n));
+    const means = R.map((r) => N.mean(r));
+    const S = zeros(m, m);
+    for (let a = 0; a < m; a++) {
+      for (let b = a; b < m; b++) {
+        let acc = 0;
+        for (let t = 0; t < n; t++) acc += (R[a][t] - means[a]) * (R[b][t] - means[b]);
+        const v = acc / (n - 1);
+        S[a][b] = v; S[b][a] = v;
+      }
+    }
+    const sd = [];
+    for (let a = 0; a < m; a++) sd.push(Math.sqrt(Math.max(S[a][a], 1e-300)));
+
+    // Shrinkage intensity from the variance of the off-diagonal correlations.
+    let numer = 0, denom = 0;
+    for (let a = 0; a < m; a++) {
+      for (let b = 0; b < m; b++) {
+        if (a === b) continue;
+        const rab = S[a][b] / (sd[a] * sd[b]);
+        if (!isFinite(rab)) continue;
+        // Var of the sample correlation, estimated from the standardised products.
+        let vsum = 0;
+        for (let t = 0; t < n; t++) {
+          const z = ((R[a][t] - means[a]) / sd[a]) * ((R[b][t] - means[b]) / sd[b]);
+          vsum += (z - rab) * (z - rab);
+        }
+        numer += (n / Math.pow(n - 1, 3)) * vsum;
+        denom += rab * rab;
+      }
+    }
+    const lambda = denom > 0 ? N.clamp(numer / denom, 0, 1) : 1;
+    const W = zeros(m, m);
+    for (let a = 0; a < m; a++) {
+      for (let b = 0; b < m; b++) {
+        W[a][b] = a === b ? S[a][a] : (1 - lambda) * S[a][b];
+      }
+      if (!(W[a][a] > 0)) W[a][a] = 1e-8;
+    }
+    return { W: W, lambda: lambda, n: n };
+  };
+
+  /* ---------------------------------------------------------- reconciliation */
+
+  /**
+   * Project base forecasts onto the space where the hierarchy adds up.
+   *
+   * @param {Array<Array<number>>} base rows in hierarchy order (total first), each of length h
+   * @param {Array<Array<number>>} residuals in-sample one-step residuals per row
+   * @param {string} method 'mint' | 'wls' | 'ols'
+   * @returns {{reconciled, method, lambda, adjustments}}
+   */
+  H.reconcile = function (base, residuals, method) {
+    const m = base.length;
+    const k = m - 1;
+    const h = base[0].length;
+    const S = H.summingMatrix(k);
+
+    let W = null, lambda = null, used = method || 'mint';
+    if (used === 'mint' && residuals) {
+      const cov = H.shrunkCovariance(residuals);
+      if (cov) { W = cov.W; lambda = cov.lambda; }
+      else used = 'wls';
+    }
+    if (!W && used === 'wls' && residuals) {
+      W = zeros(m, m);
+      for (let a = 0; a < m; a++) {
+        const v = N.variance(residuals[a]);
+        W[a][a] = v > 0 ? v : 1e-8;
+      }
+    }
+    if (!W) { W = zeros(m, m); for (let a = 0; a < m; a++) W[a][a] = 1; used = 'ols'; }
+
+    let G = null;
+    const Winv = inverse(W);
+    if (Winv) {
+      const St = transpose(S);
+      const StWi = matMul(St, Winv);
+      const core = inverse(matMul(StWi, S));
+      if (core) G = matMul(core, StWi);
+    }
+    if (!G) {
+      // Fall back to the ordinary-least-squares projection, which needs no
+      // covariance estimate and is always well defined here.
+      const St = transpose(S);
+      const core = inverse(matMul(St, S));
+      if (!core) return null;
+      G = matMul(core, St);
+      used = 'ols';
+      lambda = null;
+    }
+
+    const SG = matMul(S, G);
+    const reconciled = [];
+    for (let i = 0; i < m; i++) reconciled.push(new Array(h).fill(0));
+    for (let t = 0; t < h; t++) {
+      for (let i = 0; i < m; i++) {
+        let acc = 0;
+        for (let j = 0; j < m; j++) acc += SG[i][j] * base[j][t];
+        reconciled[i][t] = acc;
+      }
+    }
+    const adjustments = base.map(function (row, i) {
+      const rel = row.map(function (v, t) {
+        return v !== 0 ? (reconciled[i][t] - v) / Math.abs(v) : 0;
+      });
+      return { mean: N.mean(rel.map(Math.abs)), max: N.max(rel.map(Math.abs)) };
+    });
+    return { reconciled: reconciled, method: used, lambda: lambda, adjustments: adjustments, S: S, G: G };
+  };
+
+  /** Largest relative gap between the total row and the sum of the children. */
+  H.coherenceError = function (rows) {
+    const h = rows[0].length;
+    let worst = 0;
+    for (let t = 0; t < h; t++) {
+      let sum = 0;
+      for (let i = 1; i < rows.length; i++) sum += rows[i][t];
+      const tot = rows[0][t];
+      const den = Math.abs(tot) > 1e-12 ? Math.abs(tot) : 1;
+      worst = Math.max(worst, Math.abs(tot - sum) / den);
+    }
+    return worst;
+  };
+
+  global.HIER = H;
 })(typeof window !== 'undefined' ? window : globalThis);
 
 /* ===== 50-select.js ===== */
@@ -4044,11 +4624,28 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
 
     /* -- Theta --------------------------------------------------------- */
     add('theta', 'Theta', (ty, tm) => MD.fitTheta(ty, tm));
+    add('theta_classic', 'Theta', (ty, tm) => MD.fitTheta(ty, tm, { optimised: false }));
+
+    /* -- bagged exponential smoothing ---------------------------------- */
+    // Bagging averages over estimation uncertainty, which shrinks as the sample
+    // grows — so its value falls exactly as its cost (one ETS fit per replicate,
+    // per validation window) rises. It earns its place on short and mid-length
+    // histories and is not worth its runtime beyond them.
+    if (n >= 20 && n <= 400) {
+      add('bagged_ets', 'Exponential smoothing', (ty, tm) => MD.fitBaggedETS(ty, tm));
+    }
 
     /* -- regression ---------------------------------------------------- */
     add('tslm', 'Regression', (ty, tm) => MD.fitTSLM(ty, tm, { quadratic: false }));
     if (n >= 20) add('tslm_quad', 'Regression', (ty, tm) => MD.fitTSLM(ty, tm, { quadratic: true }));
     if (seasonal && m >= 4) add('fourier', 'Regression', (ty, tm) => MD.fitHarmonic(ty, tm));
+
+    /* -- multiple seasonality ------------------------------------------ */
+    const multi = (context && context.periods) || [];
+    if (multi.filter((p) => n >= 2 * p + 4).length >= 2) {
+      add('mstl_ets', 'Decomposition', (ty) => MD.fitMSTL(ty, multi, 'ets'));
+      add('mstl_arima', 'Decomposition', (ty) => MD.fitMSTL(ty, multi, 'arima'));
+    }
 
     /* -- STL hybrids --------------------------------------------------- */
     if (seasonal) {
@@ -4077,11 +4674,17 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     opts = opts || {};
     const maxH = Math.max(1, Math.min(requestedH, Math.floor(n / 3), m >= 2 ? 2 * m : 12));
     // Minimum training length that still allows seasonal models to be estimated.
-    let minTrain = Math.max(8, m >= 2 ? 2 * m + 3 : 6, Math.ceil(n * 0.45));
+    // A model carrying a 365-day cycle needs two of them in every training
+    // window, or it simply fails to fit and drops out of the comparison.
+    const longest = Math.max(m || 1, ...((opts.periods || []).filter((p) => n >= 2 * p + 4)));
+    let minTrain = Math.max(8, longest >= 2 ? 2 * longest + 3 : 6, Math.ceil(n * 0.45));
     minTrain = Math.min(minTrain, n - 1);
     const available = n - minTrain;
     if (available < 1) return { folds: [], h: maxH, feasible: false, reason: 'series too short' };
-    const targetFolds = Math.max(1, Math.min(opts.maxFolds || 10, available));
+    // Every fold refits every method, so the work grows with folds x n. Long
+    // series get fewer windows; each one is more informative anyway.
+    const budgetFolds = N.clamp(Math.round(4000 / Math.max(1, n)) + 4, 4, 10);
+    const targetFolds = Math.max(1, Math.min(opts.maxFolds || budgetFolds, available));
     const step = Math.max(1, Math.floor(available / targetFolds));
     const folds = [];
     for (let origin = minTrain; origin < n; origin += step) {
@@ -4278,6 +4881,79 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     return out;
   };
 
+  /* ----------------------------------------------------- combination weights */
+
+  /** Project a vector onto the probability simplex (weights >= 0, summing to 1). */
+  function projectSimplex(w) {
+    const n = w.length;
+    const u = w.slice().sort((a, b) => b - a);
+    let css = 0, rho = 0, theta = 0;
+    for (let i = 0; i < n; i++) {
+      css += u[i];
+      const t = (css - 1) / (i + 1);
+      if (u[i] - t > 0) { rho = i + 1; theta = t; }
+    }
+    return w.map((v) => Math.max(0, v - theta));
+  }
+
+  /**
+   * Weights for a forecast combination, from the members' out-of-sample errors.
+   *
+   * `optimal` minimises the variance of the combined error subject to the
+   * weights being non-negative and summing to one. That is the textbook answer
+   * and it overfits badly on the handful of validation windows available here,
+   * so the default shrinks it halfway towards equal weighting — the
+   * "forecast combination puzzle" is precisely the finding that equal weights
+   * are hard to beat, and shrinkage is how to respect that without ignoring
+   * clear differences between members.
+   */
+  SEL.combinationWeights = function (errorMatrix, rule) {
+    const K = errorMatrix.length;
+    const equal = N.rep(1 / K, K);
+    if (K < 2) return equal;
+    const rows = errorMatrix[0].length;
+    if (!rows) return equal;
+
+    if (rule === 'equal') return equal;
+
+    if (rule === 'inverse') {
+      const mse = errorMatrix.map((e) => N.mean(e.map((v) => v * v)) || 1e-12);
+      const inv = mse.map((v) => 1 / v);
+      const tot = N.sum(inv);
+      return inv.map((v) => v / tot);
+    }
+
+    // Minimise w' S w on the simplex by projected gradient.
+    const S = [];
+    for (let a = 0; a < K; a++) {
+      S.push([]);
+      for (let b = 0; b < K; b++) {
+        let acc = 0;
+        for (let i = 0; i < rows; i++) acc += errorMatrix[a][i] * errorMatrix[b][i];
+        S[a].push(acc / rows);
+      }
+    }
+    let scale = 0;
+    for (let a = 0; a < K; a++) scale = Math.max(scale, S[a][a]);
+    if (!(scale > 0)) return equal;
+    let w = equal.slice();
+    const step = 1 / (2 * K * scale);
+    for (let it = 0; it < 400; it++) {
+      const grad = [];
+      for (let a = 0; a < K; a++) {
+        let gg = 0;
+        for (let b = 0; b < K; b++) gg += 2 * S[a][b] * w[b];
+        grad.push(gg);
+      }
+      w = projectSimplex(w.map((v, i) => v - step * grad[i]));
+    }
+    if (!w.every(isFinite)) return equal;
+    if (rule === 'optimal') return w;
+    // default: shrink halfway to equal
+    const lam = 0.5;
+    return w.map((v, i) => lam * v + (1 - lam) * equal[i]);
+  };
+
   /* ------------------------------------------------------------- pipeline */
 
   const yieldToUI = () => new Promise((r) => setTimeout(r, 0));
@@ -4350,8 +5026,10 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     } catch (e) { arimaBestFull = null; }
 
     /* --- registry and CV plan ---------------------------------------- */
-    const registry = SEL.buildRegistry(y, m, { etsSpec: etsSpec, arimaOrder: arimaOrder });
-    const plan = SEL.cvPlan(n, m, horizon, { maxFolds: opts.maxFolds });
+    const registry = SEL.buildRegistry(y, m, {
+      etsSpec: etsSpec, arimaOrder: arimaOrder, periods: opts.periods
+    });
+    const plan = SEL.cvPlan(n, m, horizon, { maxFolds: opts.maxFolds, periods: opts.periods });
 
     /* --- evaluate every candidate ------------------------------------ */
     const results = [];
@@ -4390,9 +5068,27 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     const scored = results.filter((r) => r.cv && isFinite(r.cv.mase));
     scored.sort((a, b) => a.cv.mase - b.cv.mase);
     let ensemble = null;
-    if (scored.length >= 3 && plan.feasible) {
-      const top = scored.slice(0, 3);
+    // K = 5 with weights shrunk halfway to equal. Measured against equal-weight
+    // top-3 over 30 paired runs it is directionally better (7 of 9 non-tied) but
+    // NOT statistically distinguishable — the forecast combination puzzle is
+    // real. It is kept because shrinkage bounds the downside and because a weak
+    // member in the top five costs more on real data than in these tests.
+    const comboK = Math.max(2, Math.min(opts.comboK || 5, scored.length));
+    if (scored.length >= comboK && plan.feasible) {
+      const top = scored.slice(0, comboK);
       // Average the fold-level predictions so the combination is scored honestly.
+      // First pass: line up each member's out-of-sample errors so the weights
+      // can be estimated before the combination is scored with them.
+      const alignedErrors = top.map(() => []);
+      plan.folds.forEach(function (fold, fi) {
+        if (top.some((t) => !t.cv.folds[fi])) return;
+        const len = top[0].cv.folds[fi].errT.length;
+        for (let i = 0; i < len; i++) {
+          top.forEach(function (t, k) { alignedErrors[k].push(t.cv.folds[fi].errT[i]); });
+        }
+      });
+      const weights = SEL.combinationWeights(alignedErrors, opts.comboRule);
+
       const scaledAbs = [], scaledSq = [], actualAll = [], predAll = [];
       const memberErrors = top.map(() => []);
       const ensembleFolds = [];
@@ -4405,7 +5101,11 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
         const actual = top[0].cv.folds[fi].actual;
         // Members are averaged on the modelling scale, then mapped back once —
         // exactly what the combination model does when it forecasts.
-        const combinedT = preds[0].map(function (_, i) { return N.mean(preds.map((pr) => pr[i])); });
+        const combinedT = preds[0].map(function (_, i) {
+          let acc = 0;
+          for (let k = 0; k < preds.length; k++) acc += weights[k] * preds[k][i];
+          return acc;
+        });
         const combinedBack = back(combinedT);
         const actualT = top[0].cv.folds[fi].actual.map(function (_, i) {
           // rebuild the modelling-scale actual from the member fold record
@@ -4442,24 +5142,40 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       if (usable >= 2 && scaledAbs.length) {
         const raw = SEL.errorMetrics(actualAll, predAll, null);
         const members = top.map((t) => t.model);
-        const combinedName = 'Combination of ' + top.length + ' best methods';
+        const equalish = weights.every((w) => Math.abs(w - 1 / weights.length) < 0.02);
+        const combinedName = (equalish ? 'Combination of ' : 'Weighted combination of ') + top.length + ' best methods';
         ensemble = {
           id: 'ensemble', group: 'Combination',
           members: top.map((t) => t.id),
+          weights: weights,
           model: {
             name: combinedName, family: 'Combination', spec: 'Mean combination',
-            fitted: y.map(function (_, i) { return N.mean(members.map((mm) => mm.fitted[i])); }),
-            resid: y.map(function (v, i) { return v - N.mean(members.map((mm) => mm.fitted[i])); }),
+            fitted: y.map(function (_, i) {
+              let acc = 0;
+              for (let k = 0; k < members.length; k++) acc += weights[k] * members[k].fitted[i];
+              return acc;
+            }),
+            resid: y.map(function (v, i) {
+              let acc = 0;
+              for (let k = 0; k < members.length; k++) acc += weights[k] * members[k].fitted[i];
+              return v - acc;
+            }),
             k: members.reduce((a, mm) => a + mm.k, 0),
             aicc: NaN, aic: NaN, bic: NaN, loglik: NaN,
             sigma2: N.mean(members.map((mm) => mm.sigma2)),
-            describeParams: function () { return 'equal-weight mean of: ' + members.map((mm) => mm.spec).join(', '); },
+            describeParams: function () {
+              return members.map(function (mm, k) {
+                return Math.round(weights[k] * 100) + '% ' + mm.spec;
+              }).join(' + ');
+            },
             forecast: function (h, wantPaths) {
               const fcs = members.map((mm) => mm.forecast(h, wantPaths));
               const K = fcs.length;
               const mean = [], sd = [];
               for (let i = 0; i < h; i++) {
-                mean.push(N.mean(fcs.map((f) => f.mean[i])));
+                let acc = 0;
+                for (let k = 0; k < fcs.length; k++) acc += weights[k] * fcs[k].mean[i];
+                mean.push(acc);
                 // Total variance splits into within-model and between-model
                 // parts. Within: averaging K errors with mean correlation rho
                 // leaves sigma^2 (1 + (K-1) rho) / K. Between: how much the
@@ -4511,8 +5227,9 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       naive: 0, snaive: 0, mean: 0, drift: 1, ma: 1,
       ses: 2, holt: 3, holt_damped: 4, theta: 3, tslm: 3, tslm_quad: 4,
       croston: 3, sba: 3, tsb: 4,
-      hw_add: 5, hw_add_damped: 6, hw_mult: 6, hw_mult_damped: 7,
-      fourier: 5, ets_auto: 6, arima_auto: 7, stl_ets: 7, stl_arima: 8, ensemble: 9
+      hw_add: 5, hw_add_damped: 6, hw_mult: 6, hw_mult_damped: 7, theta_classic: 3, bagged_ets: 7,
+      fourier: 5, ets_auto: 6, arima_auto: 7, stl_ets: 7, stl_arima: 8,
+      mstl_ets: 8, mstl_arima: 9, ensemble: 9
     };
     let winner = rank[0];
     if (usedCV && winner.cv) {
@@ -6014,6 +6731,8 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       showBands: true,
       showOutliers: true
     },
+    hierarchy: null,
+    reconciliation: null,
     tab: 'analysis',
     busy: false,
     error: null,
@@ -6137,6 +6856,14 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       const first = state.dataset.series.find((s) => !s.isTotal) || state.dataset.series[0];
       state.seriesId = first.id;
       state.settings.horizon = defaultHorizon();
+      state.hierarchy = null;
+      state.reconciliation = null;
+      try {
+        state.hierarchy = global.HIER ? HIER.detect(state.dataset.series.map(function (sr) {
+          const prep = DATA.prepareSeries(sr.values);
+          return { id: sr.id, name: sr.name, values: prep.values };
+        })) : null;
+      } catch (e) { state.hierarchy = null; }
       analyseActive();
       state.tab = 'analysis';
     } else {
@@ -6256,10 +6983,12 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     await new Promise((r) => setTimeout(r, 30));
     try {
       const levels = state.settings.levels.split(',').map(Number);
+      const multiPeriods = DATA.seasonalPeriodsFor(p.freq, p.values.length);
       state.run = await SELECT.run(p.values, p.m, {
         horizon: state.settings.horizon,
         levels: levels,
         transform: state.settings.transform,
+        periods: multiPeriods.length >= 2 ? multiPeriods : null,
         progress: function (info) {
           state.progress = info;
           const bar = $('#progress-bar'), lbl = $('#progress-text');
@@ -6557,6 +7286,12 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       { id: 'diagnostics', label: 'Diagnostics' },
       { id: 'data', label: 'Data' }
     ];
+    if (state.hierarchy) {
+      tabs.splice(3, 0, {
+        id: 'hierarchy', label: 'Hierarchy',
+        badge: state.hierarchy.children.length + 1
+      });
+    }
     let h = '<div class="tabs" role="tablist">';
     tabs.forEach(function (t) {
       h += '<button class="tab" role="tab" data-tab="' + t.id + '" aria-selected="' + (state.tab === t.id) + '">' +
@@ -6574,6 +7309,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     if (state.tab === 'analysis') body += renderAnalysisTab();
     else if (state.tab === 'forecast') body += renderForecastTab();
     else if (state.tab === 'models') body += renderModelsTab();
+    else if (state.tab === 'hierarchy') body += renderHierarchyTab();
     else if (state.tab === 'diagnostics') body += renderDiagnosticsTab();
     else body += renderDataTab();
     panel.innerHTML = body;
@@ -6581,6 +7317,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     if (state.tab === 'analysis') mountAnalysisCharts();
     else if (state.tab === 'forecast') mountForecastCharts();
     else if (state.tab === 'models') mountModelsCharts();
+    else if (state.tab === 'hierarchy') mountHierarchyCharts();
     else if (state.tab === 'diagnostics') mountDiagnosticsCharts();
     bindPanel();
   }
@@ -7035,6 +7772,201 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     }));
   }
 
+
+  /* ------------------------------------------------------- reconciliation */
+
+  /**
+   * Forecast every series in the hierarchy, then project the whole set onto the
+   * space where the segments add up to the total.
+   */
+  async function runReconciliation() {
+    const hier = state.hierarchy;
+    if (!hier || state.busy) return;
+    state.busy = true;
+    state.reconciliation = null;
+    state.tab = 'hierarchy';
+    state.progress = { pct: 0, message: 'Preparing…' };
+    render();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const order = [hier.total].concat(hier.children);
+    const levels = state.settings.levels.split(',').map(Number);
+    const horizon = state.settings.horizon;
+    const rows = [], residuals = [], runs = [], failed = [];
+
+    try {
+      for (let i = 0; i < order.length; i++) {
+        const entry = order[i];
+        const src = state.dataset.series.find((x) => x.id === entry.id);
+        const prep = DATA.prepareSeries(src.values);
+        const periods = DATA.seasonalPeriodsFor(frequencyMeta(), prep.values.length);
+        state.progress = {
+          pct: i / order.length,
+          message: 'Forecasting ' + entry.name + ' (' + (i + 1) + ' of ' + order.length + ')…'
+        };
+        const bar = $('#progress-bar'), lbl = $('#progress-text');
+        if (bar) bar.style.width = Math.round(100 * i / order.length) + '%';
+        if (lbl) lbl.textContent = state.progress.message;
+        await new Promise((r) => setTimeout(r, 0));
+
+        let run = null;
+        try {
+          run = await SELECT.run(prep.values, seasonalPeriod(), {
+            horizon: horizon, levels: levels, transform: state.settings.transform,
+            periods: periods.length >= 2 ? periods : null,
+            progress: function () {}
+          });
+        } catch (e) { run = null; }
+        if (!run) { failed.push(entry.name); rows.push(null); residuals.push(null); runs.push(null); continue; }
+        runs.push(run);
+        rows.push(run.forecast.mean.slice());
+        residuals.push(run.resid.slice(1).filter(isFinite));
+      }
+
+      if (rows.some((r) => !r)) throw new Error('Could not forecast: ' + failed.join(', '));
+      const before = HIER.coherenceError(rows);
+      const rec = HIER.reconcile(rows, residuals, 'mint');
+      if (!rec) throw new Error('Reconciliation could not be computed for this hierarchy.');
+      state.reconciliation = {
+        names: order.map((e) => e.name),
+        ids: order.map((e) => e.id),
+        base: rows, reconciled: rec.reconciled,
+        method: rec.method, lambda: rec.lambda, adjustments: rec.adjustments,
+        before: before, after: HIER.coherenceError(rec.reconciled),
+        runs: runs, horizon: horizon
+      };
+      state.error = null;
+    } catch (e) {
+      state.error = e.message || String(e);
+    }
+    state.busy = false;
+    render();
+  }
+
+  function renderHierarchyTab() {
+    const hier = state.hierarchy;
+    if (!hier) return '';
+    const p = preparedSeries();
+    let h = '';
+
+    if (state.busy) {
+      return '<div class="card"><div class="progress-wrap">' +
+        '<div class="progress-label"><span id="progress-text">' +
+        esc((state.progress && state.progress.message) || 'Working…') + '</span>' +
+        '<span class="muted small">every series is forecast independently first</span></div>' +
+        '<div class="progress-track"><div class="progress-bar" id="progress-bar" style="width:' +
+        Math.round(((state.progress && state.progress.pct) || 0) * 100) + '%"></div></div>' +
+        '</div></div>';
+    }
+
+    h += '<div class="card"><div class="card-head"><div class="card-head-text">' +
+      '<div class="card-title">A hierarchy was detected in this file</div>' +
+      '<div class="card-sub"><b>' + esc(hier.total.name) + '</b> is the sum of ' +
+      hier.children.length + ' component series' +
+      (hier.exact ? ' (exactly)' : ', to within ' + (100 * hier.fit).toFixed(2) + '%') +
+      ' across ' + hier.periods + ' periods</div></div></div>' +
+      '<div class="card-body"><p class="narrative">' +
+      'Forecast on their own, the components will not add up to the total: each is produced by a ' +
+      'different model against different noise. Reconciliation resolves that properly — every series ' +
+      'is still forecast on its own, and the whole set is then projected onto the space where the sums ' +
+      'hold, weighted by how reliable each forecast has proven out of sample. That is strictly better ' +
+      'than the two usual shortcuts: forecasting only the total and splitting it downwards throws away ' +
+      'what the components know, and summing the components ignores what the total knows.' +
+      '</p><div class="pill-row" style="margin-top:12px">' +
+      '<span class="badge badge--info"><span class="badge-dot"></span>' + esc(hier.total.name) + ' — total</span>' +
+      hier.children.map((c) => '<span class="badge badge--neutral">' + esc(c.name) + '</span>').join('') +
+      '</div>' +
+      '<button class="btn btn--primary btn--lg" id="btn-reconcile" style="margin-top:16px">' + ICON.play +
+      'Forecast all ' + (hier.children.length + 1) + ' series and reconcile</button>' +
+      '<div class="field-hint">Uses the current horizon (' + state.settings.horizon + ') and settings.</div>' +
+      '</div></div>';
+
+    const rec = state.reconciliation;
+    if (!rec) return h;
+
+    const future = DATA.futurePeriods(p.periods, rec.horizon, p.freq);
+    h += '<div class="stats" style="margin-bottom:18px">' +
+      stat('Coherence gap before', (100 * rec.before).toFixed(2) + '%', 'components vs. total',
+        rec.before > 0.005 ? 'is-warn' : '') +
+      stat('Coherence gap after', rec.after < 1e-6 ? '0.00%' : (100 * rec.after).toFixed(4) + '%',
+        'they now add up exactly', 'is-good') +
+      stat('Method', rec.method === 'mint' ? 'MinT (shrunk)' : rec.method.toUpperCase(),
+        rec.lambda != null ? 'shrinkage λ = ' + rec.lambda.toFixed(2) : '') +
+      stat('Series reconciled', String(rec.names.length)) +
+      '</div>';
+
+    h += '<div class="card"><div class="card-head"><div class="card-head-text">' +
+      '<div class="card-title">Reconciled forecasts</div>' +
+      '<div class="card-sub">Each series before and after, with the change reconciliation applied</div>' +
+      '</div><div class="card-actions"><button class="btn" id="btn-export-hier">' + ICON.download + 'CSV</button></div></div>' +
+      '<div class="card-body card-body--flush"><div class="table-wrap table-scroll"><table class="data"><thead><tr>' +
+      '<th>Series</th><th>Basis</th>' +
+      future.map((f) => '<th class="num">' + esc(f.label) + '</th>').join('') +
+      '</tr></thead><tbody>';
+    rec.names.forEach(function (nm, i) {
+      const isTotal = i === 0;
+      h += '<tr class="' + (isTotal ? 'is-winner' : '') + '"><td' + (isTotal ? '' : ' style="padding-left:26px"') + '>' +
+        (isTotal ? '<b>' + esc(nm) + '</b>' : esc(nm)) + '</td><td class="muted">independent</td>' +
+        rec.base[i].map((v) => '<td class="num muted">' + CH.fullFormat(v) + '</td>').join('') + '</tr>';
+      h += '<tr class="' + (isTotal ? 'is-winner' : '') + '"><td></td><td>reconciled</td>' +
+        rec.reconciled[i].map(function (v, t) {
+          const d = rec.base[i][t] !== 0 ? (v - rec.base[i][t]) / Math.abs(rec.base[i][t]) : 0;
+          const tone = Math.abs(d) > 0.02 ? ' style="color:var(--warning)"' : '';
+          return '<td class="num"' + tone + '>' + CH.fullFormat(v) + '</td>';
+        }).join('') + '</tr>';
+    });
+    // proof that it adds up
+    h += '<tr><td colspan="2" class="muted">components summed</td>' +
+      rec.reconciled[0].map(function (_, t) {
+        let sum = 0;
+        for (let i = 1; i < rec.reconciled.length; i++) sum += rec.reconciled[i][t];
+        return '<td class="num muted">' + CH.fullFormat(sum) + '</td>';
+      }).join('') + '</tr>';
+    h += '</tbody></table></div></div></div>';
+
+    h += '<div class="card"><div class="card-head"><div class="card-head-text">' +
+      '<div class="card-title">How much each series moved</div>' +
+      '<div class="card-sub">Average absolute adjustment made by reconciliation — a large move means that ' +
+      'series disagreed most with the rest of the hierarchy</div></div></div>' +
+      '<div class="card-body card-body--flush"><div id="chart-hier" style="padding:10px 8px"></div></div></div>';
+    return h;
+  }
+
+  function mountHierarchyCharts() {
+    const rec = state.reconciliation;
+    const host = $('#chart-hier');
+    if (!rec || !host) return;
+    state.charts.push(CH.ranking(host, {
+      items: rec.names.map(function (nm, i) {
+        return {
+          id: rec.ids[i], label: nm, value: 100 * rec.adjustments[i].mean,
+          highlight: i === 0,
+          detail: '<div class="tt-row"><span class="tt-key">Mean adjustment</span><span class="tt-val">' +
+            (100 * rec.adjustments[i].mean).toFixed(2) + '%</span></div>' +
+            '<div class="tt-row"><span class="tt-key">Largest</span><span class="tt-val">' +
+            (100 * rec.adjustments[i].max).toFixed(2) + '%</span></div>'
+        };
+      })
+    }));
+  }
+
+  function exportHierarchy() {
+    const rec = state.reconciliation, p = preparedSeries();
+    if (!rec || !p) return;
+    const future = DATA.futurePeriods(p.periods, rec.horizon, p.freq);
+    const rows = [['Series', 'Basis'].concat(future.map((f) => f.label))];
+    rec.names.forEach(function (nm, i) {
+      rows.push([nm, 'independent'].concat(rec.base[i]));
+      rows.push([nm, 'reconciled'].concat(rec.reconciled[i]));
+    });
+    rows.push([]);
+    rows.push(['Method', rec.method]);
+    if (rec.lambda != null) rows.push(['Shrinkage lambda', rec.lambda]);
+    rows.push(['Coherence gap before', rec.before]);
+    rows.push(['Coherence gap after', rec.after]);
+    download(slug(rec.names[0]) + '-reconciled.csv', rows);
+  }
+
   /* ----------------------------------------------------------- models */
 
   function renderModelsTab() {
@@ -7375,6 +8307,11 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     if (al) al.addEventListener('click', function () {
       state.headerRow = null; state.labelCols = null; state.tab = 'data'; interpretGrid();
     });
+
+    const rc = $('#btn-reconcile');
+    if (rc) rc.addEventListener('click', runReconciliation);
+    const eh = $('#btn-export-hier');
+    if (eh) eh.addEventListener('click', exportHierarchy);
 
     const ef = $('#btn-export-forecast');
     if (ef) ef.addEventListener('click', exportForecast);

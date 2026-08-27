@@ -20,6 +20,9 @@ It is one file — no build step, no server, and it never contacts the network.
 3. **Generate a forecast.** Every applicable method is fitted, validated on
    rolling out-of-sample windows, ranked, and the best performer is used. The
    horizon is adjustable, and any other method can be substituted by hand.
+4. **Reconcile a hierarchy**, when the file contains one. If one series is the
+   sum of others — segments and a group total — every series is forecast on its
+   own and the set is then projected onto the space where the sums hold.
 
 ### Reading the data
 
@@ -79,13 +82,55 @@ statistic, plus:
 | Family | Methods |
 |---|---|
 | Benchmarks | mean, naïve, seasonal naïve, drift, moving average |
-| Exponential smoothing | full ETS innovations state-space family (additive and multiplicative error, none/additive/damped trend, none/additive/multiplicative season), specification chosen by AICc; SES, Holt, damped trend and Holt–Winters are also listed by name |
+| Exponential smoothing | full ETS innovations state-space family (additive and multiplicative error, none/additive/damped trend, none/additive/multiplicative season), specification chosen by AICc; SES, Holt, damped trend and Holt–Winters also listed by name; **bagged ETS** — Box–Cox, STL and a moving-block bootstrap of the remainder, averaged over replicates |
 | ARIMA | ARIMA/SARIMA estimated by conditional sum of squares with stationarity and invertibility enforced through the Jones transform; orders found by Hyndman–Khandakar stepwise search after unit-root and seasonal-strength tests fix *d* and *D* |
-| Theta | classic Theta with seasonal adjustment |
+| Theta | **optimised Theta** (θ estimated jointly with α) and the classic θ = 2 form, both seasonally adjusted |
 | Regression | linear and quadratic trend with seasonal dummies; dynamic harmonic (Fourier) regression with the number of harmonics chosen by AICc |
-| Decomposition | STL + ETS, STL + ARIMA |
+| Decomposition | STL + ETS, STL + ARIMA, and **MSTL + ETS / MSTL + ARIMA** for series carrying two rhythms at once |
 | Intermittent demand | Croston, Syntetos–Boylan approximation, TSB |
-| Combination | equal-weight mean of the three strongest methods |
+| Combination | the five strongest methods, weighted by the variance of their out-of-sample errors and shrunk halfway to equal weighting |
+
+### Multiple seasonality
+
+Daily data usually carries a weekly rhythm *and* a yearly one; hourly data
+carries a daily and a weekly one. A single STL can only hold one of them, so
+each component is extracted in turn against the series with the others already
+removed (MSTL). The period set comes from the calendar — daily → 7 and 365,
+hourly → 24 and 168 — and any period the history is too short to estimate is
+dropped. Where the headers carry no calendar the periods are searched for
+instead, with one guard: a period that is a multiple of one already found (168
+contains 24) can represent it entirely, so the pair is not identifiable and only
+one is reported.
+
+### Hierarchical reconciliation
+
+When one series in the file is the sum of others, forecasting them
+independently leaves the components not adding up to the total — each came from
+a different model fitted against different noise. The two usual shortcuts are
+both lossy: forecasting only the total and apportioning it downwards discards
+what the components know, and summing the components discards what the total
+knows.
+
+Reconciliation does it properly. Every series is forecast on its own, and the
+whole set is projected onto the space where the sums hold, weighted by how
+reliable each base forecast has proven — **MinT** (Wickramasuriya,
+Athanasopoulos & Hyndman), with the error covariance shrunk towards its diagonal
+because inverting a badly estimated covariance is what makes MinT unstable in
+practice. The total is found numerically, not by its name, so a column called
+"Total" that isn't one will not be treated as one, and a total that is called
+something else still will be.
+
+That the weighting matters is not a detail. Over 400 Monte Carlo replications:
+
+| reconciliation | mean absolute error | vs. unreconciled |
+|---|---|---|
+| none | 3.808% | — |
+| OLS (unweighted) | 4.182% | **+0.375pp, worse** (t = +15.7) |
+| WLS / MinT | 3.452% | **−0.355pp, better** (t = −23.8, better in 369/400) |
+
+Unweighted reconciliation makes accuracy *worse*, because it treats a reliable
+group forecast and a noisy segment forecast as equally informative. MinT is the
+default here for that reason.
 
 ### How the winner is chosen
 
@@ -132,7 +177,7 @@ copy-to-clipboard fallback, so export is never a dead button.
 ## Development
 
 ```
-node test/run-tests.js   # 227 checks over the numerical core
+node test/run-tests.js   # 265 checks over the numerical core
 node test/backtest.js    # accuracy against held-out data (REPS=32 for a tighter estimate)
 node build.js            # rebuild dist/forecast-studio.html from src/
 ```
@@ -147,17 +192,28 @@ a near-random-walk price index and a slow linear trend — at 16 replications ea
 
 | | MASE |
 |---|---|
-| **Forecast Studio** | **1.144** |
+| **Forecast Studio** | **1.130** |
 | seasonal naïve benchmark | 1.627 |
 
-29–30% better than the benchmark. Paired per replication, it is significantly
-better than auto-ARIMA alone (−0.213 ± 0.057, t = −3.8) and statistically level
-with always using the best AICc-selected ETS (−0.029 ± 0.034) — which is the
-point of a selection layer: match the best single method without knowing in
-advance which one it will be.
+31% better than the benchmark. Paired per replication, it is significantly
+better than auto-ARIMA alone (−0.227 ± 0.055, t = −4.2) and ahead of always
+using the best AICc-selected ETS (−0.043 ± 0.036) — which is the point of a
+selection layer: match or beat the best single method without knowing in advance
+which one it will be.
 
-Interval coverage across the same runs: **81.0% for the nominal 80% band, 93.2%
+Interval coverage across the same runs: **82.1% for the nominal 80% band, 94.3%
 for the nominal 95% band.** Before calibration these were 77.1% and 91.3%.
+
+### What was measured and rejected
+
+Not everything tried survived. Combination weighting was compared against
+equal weights over 30 paired runs: shrunk, inverse-MSE and fully optimal
+weights were all *directionally* better but none was statistically
+distinguishable (|t| < 0.6). That is the forecast combination puzzle — equal
+weights really are hard to beat. Five members with weights shrunk halfway to
+equal is kept because it was better in 7 of 9 non-tied runs and shrinkage bounds
+the downside, not because the evidence is strong. Unweighted (OLS)
+reconciliation was measured and **rejected**: it makes accuracy worse.
 
 `src/index.html` loads the modules separately for development; `build.js` inlines
 them into the single distributable file. Both behave identically.
@@ -208,3 +264,18 @@ versus stationary processes.
   observations it will find 6 rather than 12, because a period of 12 leaves too
   few observations per phase to estimate. Set the period manually when you know
   it — the control is right there in the sidebar.
+- **This is a univariate tool, and that is its real ceiling.** The frontier of
+  forecasting accuracy on large panels belongs to global models that learn
+  across many related series at once — gradient-boosted trees of the kind that
+  won M5, and neural architectures of the kind that won M4. They need a panel of
+  related histories and a training step, neither of which fits a single-file
+  browser tool that forecasts the series in front of it. Within univariate
+  statistical forecasting the roster here is at the frontier; against a
+  well-tuned global model on a large panel it is not, and no amount of work
+  inside this architecture would change that.
+- TBATS is not implemented. MSTL covers most of what it is used for; the gap is
+  non-integer seasonal periods.
+- Long daily histories are the slow case: about 11 seconds for 1000 observations
+  with two seasonal periods, against 1–2 seconds for typical monthly or
+  quarterly business data. Bagging is skipped past 400 observations, where its
+  value has fallen and its cost has risen.

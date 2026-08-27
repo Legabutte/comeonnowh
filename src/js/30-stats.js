@@ -311,11 +311,34 @@
    * @param {Array} rw optional robustness weights
    * @param {Array} at evaluation abscissae (defaults to 0..n-1)
    */
-  ST.loess = function (y, q, degree, rw, at) {
+  ST.loess = function (y, q, degree, rw, at, jump) {
     const n = y.length;
     degree = degree == null ? 1 : degree;
     q = Math.max(degree + 1, Math.min(Math.round(q), n));
     at = at || N.range(0, n);
+
+    // Cleveland's jump: with a wide window the fit barely moves between
+    // neighbouring points, so evaluate on a coarse grid and interpolate
+    // between. A span of 500 over 1000 points costs O(n·q) per call otherwise,
+    // which is what made long daily series take tens of seconds.
+    if (jump == null) jump = Math.max(1, Math.floor(q / 10));
+    if (jump > 1 && at.length > 4 * jump) {
+      const grid = [];
+      for (let i = 0; i < at.length; i += jump) grid.push(at[i]);
+      if (grid[grid.length - 1] !== at[at.length - 1]) grid.push(at[at.length - 1]);
+      const fitted = ST.loess(y, q, degree, rw, grid, 1);
+      const res = new Array(at.length);
+      let gi = 0;
+      for (let i = 0; i < at.length; i++) {
+        while (gi < grid.length - 2 && grid[gi + 1] < at[i]) gi++;
+        const x0 = grid[gi], x1 = grid[gi + 1];
+        if (x1 == null || x1 === x0) { res[i] = fitted[gi]; continue; }
+        const t = (at[i] - x0) / (x1 - x0);
+        res[i] = fitted[gi] + t * (fitted[gi + 1] - fitted[gi]);
+      }
+      return res;
+    }
+
     const out = [];
     for (let idx = 0; idx < at.length; idx++) {
       const x0 = at[idx];
@@ -500,6 +523,90 @@
     if (multiplicative) { const mu = N.mean(idx); if (mu > 0) for (let s = 0; s < m; s++) idx[s] /= mu; }
     else { const mu = N.mean(idx); for (let s = 0; s < m; s++) idx[s] -= mu; }
     return { trend: trend, indices: idx, multiplicative: !!multiplicative };
+  };
+
+  /* ------------------------------------------------- multiple seasonality */
+
+  /**
+   * Multiple seasonal-trend decomposition by loess (MSTL).
+   *
+   * Daily data usually carries a weekly rhythm and a yearly one at the same
+   * time; hourly data carries a daily and a weekly one. A single STL can only
+   * hold one, so each component is extracted in turn against the series with the
+   * other components already removed, and the whole thing is iterated.
+   *
+   * @param {Array<number>} y
+   * @param {Array<number>} periods ascending seasonal periods
+   * @returns {{trend, seasonals:Array<Array>, seasonal, remainder, periods, strengths}}
+   */
+  ST.mstl = function (y, periods, opts) {
+    opts = opts || {};
+    const n = y.length;
+    const usable = (periods || []).filter((p) => p >= 2 && n >= 2 * p + 4)
+      .slice().sort((a, b) => a - b);
+    if (!usable.length) return null;
+
+    const seasonals = usable.map(() => N.rep(0, n));
+    let trend = N.rep(0, n);
+    const iterations = opts.iterations || 2;
+
+    for (let it = 0; it < iterations; it++) {
+      for (let k = 0; k < usable.length; k++) {
+        // Remove every other seasonal component, then read this one off.
+        const partial = y.map(function (v, i) {
+          let acc = v;
+          for (let j = 0; j < usable.length; j++) if (j !== k) acc -= seasonals[j][i];
+          return acc;
+        });
+        const dec = ST.stl(partial, usable[k], { robust: opts.robust, outer: opts.robust ? 3 : 0 });
+        if (!dec) continue;
+        seasonals[k] = dec.seasonal.slice();
+        trend = dec.trend.slice();
+      }
+    }
+
+    const seasonal = N.rep(0, n).map(function (_, i) {
+      let acc = 0;
+      for (let k = 0; k < usable.length; k++) acc += seasonals[k][i];
+      return acc;
+    });
+    const remainder = y.map((v, i) => v - trend[i] - seasonal[i]);
+    const strengths = seasonals.map(function (sc) {
+      return strength(remainder, remainder.map((r, i) => r + sc[i]));
+    });
+    return {
+      trend: trend, seasonals: seasonals, seasonal: seasonal, remainder: remainder,
+      periods: usable, strengths: strengths,
+      trendStrength: strength(remainder, remainder.map((r, i) => r + trend[i]))
+    };
+  };
+
+  /**
+   * Find up to `maxCount` seasonal periods in the values, strongest first.
+   * Each accepted period is removed before looking for the next, so a weekly
+   * rhythm does not mask a yearly one.
+   */
+  ST.detectPeriods = function (y, maxCount, opts) {
+    maxCount = maxCount || 2;
+    const found = [];
+    let work = y.slice();
+    for (let i = 0; i < maxCount; i++) {
+      const d = ST.detectPeriod(work, opts);
+      if (!d) break;
+      if (found.indexOf(d.m) >= 0) break;
+      // A period that is a multiple of one already found can represent it
+      // entirely (168 contains 24, 28 contains 7), so the longer cycle absorbs
+      // the shorter and the pair is not independently identifiable. Only take a
+      // second period that is genuinely distinct.
+      if (found.length && found.some((f) => d.m % f === 0 || f % d.m === 0)) break;
+      found.push(d.m);
+      if (i + 1 >= maxCount) break;
+      // Strip the component just found before searching again.
+      const dec = ST.stl(work, d.m);
+      if (!dec) break;
+      work = work.map((v, k) => v - dec.seasonal[k]);
+    }
+    return found.sort((a, b) => a - b);
   };
 
   /* ------------------------------------------------- seasonal period search */

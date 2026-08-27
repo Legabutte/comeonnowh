@@ -402,7 +402,10 @@
       return init0.b;
     });
 
-    const res = N.optimizeBounded(objective, start, lower, upper, { maxIter: opts.maxIter || 260 * names.length });
+    // The simplex converges well before the nominal cap; on long series the
+    // cap alone dominates the runtime, so it is scaled by length.
+    const iterBudget = opts.maxIter || Math.round(N.clamp(60000 / n, 90, 260) * names.length);
+    const res = N.optimizeBounded(objective, start, lower, upper, { maxIter: iterBudget });
     const u = unpack(res.x);
     const run = etsRun(y, m, model, u.par, u.init);
     if (!run.ok) return null;
@@ -781,37 +784,58 @@
     const lin = N.ols(X, Y);
     if (!lin) return null;
     const a = lin.beta[0], b = lin.beta[1];
-    // theta = 2 line
-    const theta2 = adj.map((v, t) => 2 * v - (a + b * (t + 1)));
-    // SES on the theta-2 line
-    const ses = fitSES(theta2);
-    if (!ses) return null;
+    // The theta decomposition writes the series as a weighted blend of the
+    // linear "theta = 0" line and a "theta" line:
+    //     y = (1/theta)·Z^theta + (1 - 1/theta)·(a + b·t)
+    // Classic Theta fixes theta at 2. Estimating it alongside alpha is the
+    // Optimised Theta Method (Fiorucci et al.), which generalises the drift the
+    // method applies instead of assuming it is exactly half the OLS slope.
+    const optimise = opts.optimised !== false;
+    function runTheta(theta, alpha) {
+      const line = (t) => a + b * (t + 1);
+      const zt = adj.map((v, t) => theta * v - (theta - 1) * line(t));
+      const se = fitSES(zt, alpha);
+      if (!se) return null;
+      const fitted = adj.map((v, t) => se.fitted[t] / theta + (1 - 1 / theta) * line(t));
+      let sse = 0;
+      for (let t = 1; t < n; t++) { const e = adj[t] - fitted[t]; sse += e * e; }
+      return { theta: theta, ses: se, fitted: fitted, sse: sse };
+    }
 
-    const fittedAdj = adj.map(function (v, t) {
-      const l0 = 0.5 * (a + b * (t + 1));
-      return l0 + 0.5 * ses.fitted[t];
-    });
+    let best = null;
+    if (optimise) {
+      const res = N.optimizeBounded(function (v) {
+        const r = runTheta(v[0], v[1]);
+        return r ? r.sse : 1e12;
+      }, [2, 0.3], [1.0, 0.02], [8, 0.98], { maxIter: 260 });
+      best = runTheta(res.x[0], res.x[1]);
+    }
+    if (!best) best = runTheta(2, null);
+    if (!best) return null;
+    const theta = best.theta;
+    const ses = best.ses;
+    const fittedAdj = best.fitted;
     const fitted = fittedAdj.map((v, i) => (seasIdx ? (multiplicative ? v * seasIdx[i % m] : v + seasIdx[i % m]) : v));
     const resid = y.map((v, i) => v - fitted[i]);
     const eff = resid.slice(1);
     const sse = N.sum(eff.map((e) => e * e));
     const sigma2 = sse / Math.max(1, eff.length - 2);
-    const ic = infoCriteria(gaussianLogLik(sse, eff.length), 4, eff.length);
+    const ic = infoCriteria(gaussianLogLik(sse, eff.length), optimise ? 5 : 4, eff.length);
     const alpha = ses.alpha;
 
     return Object.assign({
-      name: 'Theta method', family: 'Theta', spec: 'Theta',
+      name: optimise ? 'Optimised Theta method' : 'Theta method',
+      family: 'Theta', spec: optimise ? 'Theta(opt)' : 'Theta',
       fitted: fitted, resid: resid, sigma2: sigma2,
       describeParams: function () {
-        return 'α=' + N.round(alpha, 3) + ', drift=' + N.round(b / 2, 4) +
+        return 'α=' + N.round(alpha, 3) + ', θ=' + N.round(theta, 3) +
+          ', drift=' + N.round(b * (1 - 1 / theta), 4) +
           (seasIdx ? ', seasonally adjusted (' + (multiplicative ? 'multiplicative' : 'additive') + ')' : '');
       },
       forecast: function (h) {
         const mean = [], sd = [];
         for (let i = 1; i <= h; i++) {
-          const linePart = a + b * (n + i);
-          const sesPart = ses.level;
-          let v = 0.5 * linePart + 0.5 * sesPart;
+          let v = ses.level / theta + (1 - 1 / theta) * (a + b * (n + i));
           if (seasIdx) v = multiplicative ? v * seasIdx[(n + i - 1) % m] : v + seasIdx[(n + i - 1) % m];
           mean.push(v);
           sd.push(Math.sqrt(sigma2 * (1 + (i - 1) * alpha * alpha)));
@@ -846,6 +870,105 @@
     return { alpha: alpha, fitted: r.fitted, level: r.level, sse: r.sse };
   }
   M.fitSESRaw = fitSES;
+
+  /* =====================================================================
+   * Bagged exponential smoothing
+   * ===================================================================*/
+
+  /**
+   * Moving-block bootstrap: resample contiguous runs so short-range structure
+   * in the remainder survives the resampling.
+   */
+  function movingBlockBootstrap(x, blockSize, rand) {
+    const n = x.length;
+    const out = [];
+    const nBlocks = Math.ceil(n / blockSize);
+    for (let b = 0; b < nBlocks; b++) {
+      const start = Math.floor(rand() * Math.max(1, n - blockSize + 1));
+      for (let i = 0; i < blockSize && out.length < n; i++) out.push(x[start + i]);
+    }
+    return out;
+  }
+
+  /**
+   * Bagged ETS (Bergmeir, Hyndman & Benítez).
+   *
+   * A single fitted model commits to one estimate of the level, trend and
+   * seasonal shape. Bootstrapping the series — Box-Cox, STL, then a moving-block
+   * resample of the remainder — and averaging an ETS forecast across the
+   * replicates averages over that estimation uncertainty, which is a measurable
+   * accuracy gain rather than a smoothing trick.
+   *
+   * The specification is chosen once on the original series and only the
+   * parameters are re-estimated per replicate, which keeps it affordable.
+   */
+  M.fitBaggedETS = function (y, m, opts) {
+    opts = opts || {};
+    const n = y.length;
+    // Each replicate is a full ETS fit, so the count is traded against the
+    // length of the series to keep the total work roughly constant.
+    const nSim = opts.nSim || N.clamp(Math.round(2400 / n), 8, 24);
+    if (n < 12) return null;
+
+    // Pick the specification once, on the data as given.
+    let spec = null, base = null;
+    M.etsCandidates(y, m, N.min(y) > 0).forEach(function (c) {
+      const f = M.fitETSModel(y, m, c);
+      if (f && isFinite(f.aicc) && (!base || f.aicc < base.aicc)) { base = f; spec = c; }
+    });
+    if (!base) return null;
+
+    const positive = N.min(y) > 0;
+    const g = positive ? ST.guerrero(y, m) : null;
+    const lambda = g && g.lambda > -0.5 && g.lambda < 1.6 ? g.lambda : null;
+    const work = lambda !== null ? ST.boxCox(y, lambda) : y.slice();
+
+    const dec = (m >= 2 && n >= 2 * m + 4)
+      ? ST.stl(work, m, { robust: true, outer: 3 })
+      : { trend: ST.loess(work, Math.max(7, Math.round(n * 0.5)), 1), seasonal: N.rep(0, n) };
+    const remainder = work.map((v, i) => v - dec.trend[i] - dec.seasonal[i]);
+    const blockSize = Math.max(3, Math.min(m >= 2 ? 2 * m : 8, Math.floor(n / 3)));
+
+    const rand = N.rng(0x5eed1);
+    const members = [];
+    for (let b = 0; b < nSim; b++) {
+      const boot = movingBlockBootstrap(remainder, blockSize, rand);
+      let series = dec.trend.map((t, i) => t + dec.seasonal[i] + boot[i]);
+      if (lambda !== null) series = ST.invBoxCox(series, lambda);
+      if (!series.every(isFinite)) continue;
+      if ((spec.error === 'M' || spec.season === 'M') && N.min(series) <= 0) continue;
+      let f = null;
+      try { f = M.fitETSModel(series, m, spec, { maxIter: 120 }); } catch (e) { f = null; }
+      if (f) members.push(f);
+    }
+    if (members.length < 4) return null;
+
+    const label = 'Bagged ETS (' + members.length + ' replicates)';
+    return Object.assign({
+      name: label, family: 'Exponential smoothing', spec: 'Bagged ' + base.spec,
+      fitted: base.fitted, resid: base.resid, sigma2: base.sigma2,
+      describeParams: function () {
+        return members.length + ' bootstrap replicates of ' + base.spec +
+          (lambda !== null ? ', Box–Cox λ=' + N.round(lambda, 2) : '') +
+          ', block size ' + blockSize;
+      },
+      forecast: function (h) {
+        const all = members.map((f) => f.forecast(h).mean);
+        const mean = [], sd = [];
+        const baseFc = base.forecast(h, false);
+        for (let i = 0; i < h; i++) {
+          const col = all.map((a) => a[i]).filter(isFinite);
+          mean.push(col.length ? N.mean(col) : baseFc.mean[i]);
+          // Estimation spread across replicates, on top of the base model's own
+          // one-step uncertainty scaled the way that model scales it.
+          const spread = col.length > 2 ? N.variance(col) : 0;
+          const own = base.sigma2 * (i + 1);
+          sd.push(Math.sqrt(Math.max(1e-12, own + spread)));
+        }
+        return analytic(mean, sd);
+      }
+    }, M.infoCriteria(base.loglik, base.k, n));
+  };
 
   /* =====================================================================
    * Regression models
@@ -995,6 +1118,74 @@
         const mean = [], sd = [];
         for (let i = 0; i < h; i++) {
           const seas = dec.seasonal[n - m + ((i) % m)];
+          mean.push(f.mean[i] + seas);
+          sd.push(f.sd ? f.sd[i] : Math.sqrt(sse / n * (i + 1)));
+        }
+        return analytic(mean, sd);
+      }
+    }, ic);
+  };
+
+  /* =====================================================================
+   * Multiple seasonality
+   * ===================================================================*/
+
+  /**
+   * MSTL decomposition, a non-seasonal model on the adjusted series, then every
+   * seasonal component added back from its own last cycle.
+   *
+   * This is the only route in the roster that can hold two rhythms at once —
+   * a weekly shape and a yearly one in daily data, or a daily and a weekly shape
+   * in hourly data. A single-period method has to discard one of them.
+   */
+  M.fitMSTL = function (y, periods, inner, opts) {
+    opts = opts || {};
+    const n = y.length;
+    const usable = (periods || []).filter((p) => p >= 2 && n >= 2 * p + 4);
+    if (usable.length < 2) return null;
+    const dec = ST.mstl(y, usable, { robust: true });
+    if (!dec) return null;
+
+    const adj = y.map((v, i) => v - dec.seasonal[i]);
+    let core;
+    if (inner === 'arima') {
+      core = M.autoArima(adj, 1, Object.assign({ seasonal: false }, opts));
+    } else {
+      let bestInner = null;
+      [{ error: 'A', trend: 'N', damped: false, season: 'N' },
+        { error: 'A', trend: 'A', damped: false, season: 'N' },
+        { error: 'A', trend: 'A', damped: true, season: 'N' }].forEach(function (c) {
+        const f = M.fitETSModel(adj, 1, c, opts);
+        if (f && (!bestInner || f.aicc < bestInner.aicc)) bestInner = f;
+      });
+      core = bestInner;
+    }
+    if (!core) return null;
+
+    const fitted = core.fitted.map((v, i) => v + dec.seasonal[i]);
+    const resid = y.map((v, i) => v - fitted[i]);
+    const sse = N.sum(resid.map((e) => e * e));
+    const kExtra = usable.reduce((a, p) => a + (p - 1), 0);
+    const ic = M.infoCriteria(gaussianLogLik(sse, n), core.k + kExtra, n);
+    const label = 'MSTL + ' + (inner === 'arima' ? 'ARIMA' : 'ETS') + ' [' + usable.join(', ') + ']';
+
+    return Object.assign({
+      name: 'Multiple seasonality — ' + label, family: 'Decomposition', spec: label,
+      fitted: fitted, resid: resid, sigma2: sse / Math.max(1, n - core.k),
+      describeParams: function () {
+        return usable.map(function (p, k) {
+          return 'period ' + p + ' strength ' + N.round(dec.strengths[k], 2);
+        }).join(', ') + '; inner model ' + core.spec;
+      },
+      forecast: function (h) {
+        const f = core.forecast(h);
+        const mean = [], sd = [];
+        for (let i = 0; i < h; i++) {
+          let seas = 0;
+          for (let k = 0; k < usable.length; k++) {
+            const p = usable[k];
+            seas += dec.seasonals[k][n - p + (i % p)];
+          }
           mean.push(f.mean[i] + seas);
           sd.push(f.sd ? f.sd[i] : Math.sqrt(sse / n * (i + 1)));
         }
