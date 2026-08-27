@@ -1388,7 +1388,17 @@
           'AICc rewards fit and penalises parameters, but it is not a substitute for genuine out-of-sample testing.') +
       (run.arimaSearch.best ? ' The ARIMA order was found by stepwise search over ' + run.arimaSearch.considered +
         ' candidate specifications; ' + run.etsSearch.considered + ' exponential smoothing forms were compared by AICc.' : '') +
-      '</p></div></div>';
+      '</p>' +
+      (run.winner.id === 'ensemble' && run.bestSingle && run.bestSingle.id !== 'ensemble'
+        ? '<p class="narrative">The forecast is a <strong>combination</strong>, not the single best-scoring method. ' +
+          'On a few dozen observations the validation scores of the leading methods differ by less than the noise in ' +
+          'the scores themselves, so picking one is close to a coin flip — and the mistakes are expensive, because the ' +
+          'method that wins the validation windows is usually the one extrapolating the strongest trend. Averaging the ' +
+          'leaders, after dropping the highest and lowest at each step so no runaway member can dominate, removes that ' +
+          'risk. The best individual method here was <strong>' + esc(run.bestSingle.model.name) + '</strong>; you can ' +
+          'select it, or any other method, from the forecast tab.</p>'
+        : '') +
+      '</div></div>';
 
     const scored = run.results.filter((r) => r.cv);
     if (scored.length) {
