@@ -238,7 +238,10 @@
       // formed exactly the way the combination model itself forms it.
       perFold.push({
         origin: fold.origin, pred: predO, actual: actualO,
-        predT: fc.mean, scale: scale.value
+        predT: fc.mean, scale: scale.value,
+        // `actual` is still on the modelling scale here, so this is the error
+        // the model's own standard errors are supposed to describe.
+        errT: actual.map((a, i) => a - fc.mean[i])
       });
       for (let i = 0; i < actualO.length; i++) {
         actualAll.push(actualO[i]);
@@ -289,6 +292,63 @@
     };
   };
 
+
+  /* ------------------------------------------------- interval calibration */
+
+  /**
+   * Turn the rolling-origin errors into the interval half-widths the model
+   * should actually be quoting, one multiplier per confidence level.
+   *
+   * Analytic intervals condition on the fitted parameters as if they were the
+   * truth, say nothing about this model having been chosen from twenty
+   * candidates on the same data, and assume Gaussian tails. Measured against
+   * held-out data the variance usually turns out about right while the tails do
+   * not, so scaling the variance barely moves coverage — the quantile is what
+   * needs calibrating.
+   *
+   * This is split-conformal calibration: standardise each out-of-sample error by
+   * the standard error predicted for its horizon, then read the empirical
+   * quantile of |z| straight off those numbers. Taking the ceil((n+1)(1-a))-th
+   * order statistic is the standard finite-sample correction, and it errs
+   * towards wider rather than narrower.
+   *
+   * @returns {{levels:Object, n:number, raw:Object}} multipliers on the
+   *          Gaussian half-width, keyed by level
+   */
+  SEL.calibrateIntervals = function (folds, sdCurve, levels) {
+    const out = { levels: {}, n: 0, raw: {} };
+    levels.forEach(function (lv) { out.levels[lv] = 1; out.raw[lv] = 1; });
+    if (!folds || !sdCurve || !sdCurve.length) return out;
+
+    const z = [];
+    folds.forEach(function (f) {
+      if (!f || !f.errT) return;
+      for (let h = 0; h < f.errT.length; h++) {
+        const sd = sdCurve[Math.min(h, sdCurve.length - 1)];
+        if (!(sd > 0) || !isFinite(f.errT[h])) continue;
+        z.push(Math.abs(f.errT[h]) / sd);
+      }
+    });
+    out.n = z.length;
+    if (z.length < 10) return out;          // too little evidence to recalibrate
+    z.sort((a, b) => a - b);
+
+    levels.forEach(function (lv) {
+      const alpha = 1 - lv / 100;
+      // Conformal order statistic; falls back to the largest observed |z|.
+      const idx = Math.ceil((z.length + 1) * (1 - alpha)) - 1;
+      const q = idx >= z.length ? z[z.length - 1] : z[Math.max(0, idx)];
+      const zNominal = Z[lv] || 1.96;
+      out.raw[lv] = q / zNominal;
+      // Calibration only ever widens. The analytic band is already the
+      // optimistic case — it ignores parameter and model-selection uncertainty —
+      // so evidence that it is too wide is far more likely to be a thin-sample
+      // artefact than a real finding, and narrowing on it is the failure that costs.
+      out.levels[lv] = N.clamp(q / zNominal, 1, 4);
+    });
+    return out;
+  };
+
   /* ------------------------------------------------------ prediction bands */
 
   const Z = { 50: 0.674490, 80: 1.281552, 90: 1.644854, 95: 1.959964, 99: 2.575829 };
@@ -297,20 +357,27 @@
    * Convert a model's forecast output into point forecasts plus interval
    * bands, from either analytic standard errors or simulated paths.
    */
-  SEL.buildIntervals = function (fc, levels, floorAtZero) {
+  SEL.buildIntervals = function (fc, levels, floorAtZero, widenByLevel) {
     levels = levels || [80, 95];
+    const widthOf = function (lv) {
+      const v = widenByLevel && widenByLevel[lv];
+      return v > 0 ? v : 1;
+    };
     const out = { mean: fc.mean.slice(), levels: {} };
     levels.forEach(function (lv) {
       const lower = [], upper = [];
+      const k = widthOf(lv);
       for (let i = 0; i < fc.mean.length; i++) {
         if (fc.paths && fc.paths.length >= 50) {
           const col = fc.paths.map((p) => p[i]).filter(isFinite).sort((a, b) => a - b);
           const lo = N.quantile(col, (1 - lv / 100) / 2);
           const hi = N.quantile(col, 1 - (1 - lv / 100) / 2);
-          lower.push(lo); upper.push(hi);
+          const mid = fc.mean[i];
+          lower.push(mid + (lo - mid) * k);
+          upper.push(mid + (hi - mid) * k);
         } else {
           const z = Z[lv] || 1.96;
-          const sd = fc.sd ? fc.sd[i] : 0;
+          const sd = (fc.sd ? fc.sd[i] : 0) * k;
           lower.push(fc.mean[i] - z * sd);
           upper.push(fc.mean[i] + z * sd);
         }
@@ -337,6 +404,14 @@
    */
   SEL.run = async function (yRaw, m, opts) {
     opts = opts || {};
+    // Defence in depth: a caller that hands over m = 1 for a series that plainly
+    // repeats would get only non-seasonal methods and a flat forecast. Look for
+    // the period in the values before concluding there isn't one.
+    let periodFromData = null;
+    if (!(m >= 2) && opts.detectPeriod !== false) {
+      try { periodFromData = ST.detectPeriod(yRaw); } catch (e) { periodFromData = null; }
+      if (periodFromData) m = periodFromData.m;
+    }
     const horizon = Math.max(1, opts.horizon || 12);
     const levels = opts.levels || [80, 95];
     const progress = opts.progress || function () {};
@@ -433,6 +508,7 @@
       // Average the fold-level predictions so the combination is scored honestly.
       const scaledAbs = [], scaledSq = [], actualAll = [], predAll = [];
       const memberErrors = top.map(() => []);
+      const ensembleFolds = [];
       let usable = 0;
       plan.folds.forEach(function (fold, fi) {
         const preds = top.map((t) => (t.cv.folds[fi] ? t.cv.folds[fi].predT : null));
@@ -442,9 +518,17 @@
         const actual = top[0].cv.folds[fi].actual;
         // Members are averaged on the modelling scale, then mapped back once —
         // exactly what the combination model does when it forecasts.
-        const combinedBack = back(preds[0].map(function (_, i) {
-          return N.mean(preds.map((pr) => pr[i]));
-        }));
+        const combinedT = preds[0].map(function (_, i) { return N.mean(preds.map((pr) => pr[i])); });
+        const combinedBack = back(combinedT);
+        const actualT = top[0].cv.folds[fi].actual.map(function (_, i) {
+          // rebuild the modelling-scale actual from the member fold record
+          return top[0].cv.folds[fi].errT[i] + top[0].cv.folds[fi].predT[i];
+        });
+        ensembleFolds.push({
+          origin: fold.origin, predT: combinedT,
+          errT: combinedT.map((v, i) => actualT[i] - v),
+          scale: top[0].cv.folds[fi].scale
+        });
         for (let i = 0; i < actual.length; i++) {
           const p = combinedBack[i];
           const e = actual[i] - p;
@@ -506,7 +590,7 @@
             ok: true, nFolds: usable, failures: 0,
             mase: N.mean(scaledAbs), rmsse: Math.sqrt(N.mean(scaledSq)),
             mae: raw.mae, rmse: raw.rmse, mape: raw.mape, smape: raw.smape, me: raw.me,
-            nPoints: scaledAbs.length, horizonProfile: [], folds: []
+            nPoints: scaledAbs.length, horizonProfile: [], folds: ensembleFolds
           },
           inSample: null,
           k: members.reduce((a, mm) => a + mm.k, 0),
@@ -556,7 +640,11 @@
 
     /* --- final forecast from the winner ------------------------------- */
     const rawFc = winner.model.forecast(horizon, true);
-    let bands = SEL.buildIntervals(rawFc, levels, lambda === null && floorAtZero);
+    const sdCurve = rawFc.sd ? rawFc.sd : sdFromPaths(rawFc);
+    const calibration = winner.cv
+      ? SEL.calibrateIntervals(winner.cv.folds, sdCurve, levels)
+      : { levels: {}, n: 0, raw: {} };
+    let bands = SEL.buildIntervals(rawFc, levels, lambda === null && floorAtZero, calibration.levels);
 
     // Undo the transform on the original scale (quantiles map through exactly).
     let fittedOriginal = winner.model.fitted.slice();
@@ -594,17 +682,36 @@
       },
       fitted: fittedOriginal,
       resid: residOriginal,
+      periodFromData: periodFromData,
       etsSearch: { best: etsBestFull, spec: etsSpec, considered: cands.length },
       arimaSearch: { best: arimaBestFull, order: arimaOrder, considered: arimaBestFull ? arimaBestFull.searchSize : 0 },
-      scale: SEL.scaleFactor(yRaw, m)
+      scale: SEL.scaleFactor(yRaw, m),
+      calibration: calibration
     };
   };
+
+  /** Standard deviation by horizon, recovered from simulated paths. */
+  function sdFromPaths(fc) {
+    if (!fc.paths || !fc.paths.length) return null;
+    const h = fc.mean.length, out = [];
+    for (let i = 0; i < h; i++) {
+      const col = fc.paths.map((p) => p[i]).filter(isFinite);
+      out.push(col.length > 2 ? N.sd(col) : 0);
+    }
+    return out;
+  }
+  SEL.sdFromPaths = sdFromPaths;
 
   /** Refit the pipeline output for a different method chosen by the user. */
   SEL.forecastWith = function (run, result, horizon, levels) {
     const floorAtZero = N.min(run.y) >= 0;
     const rawFc = result.model.forecast(horizon, true);
-    let bands = SEL.buildIntervals(rawFc, levels || run.levels, run.lambda === null && floorAtZero);
+    const sdCurve = rawFc.sd ? rawFc.sd : sdFromPaths(rawFc);
+    const lv = levels || run.levels;
+    const calibration = result.cv
+      ? SEL.calibrateIntervals(result.cv.folds, sdCurve, lv)
+      : { levels: {}, n: 0, raw: {} };
+    let bands = SEL.buildIntervals(rawFc, lv, run.lambda === null && floorAtZero, calibration.levels);
     if (run.lambda !== null) {
       const s2 = result.model.sigma2;
       const backMean = ST.invBoxCox(bands.mean, run.lambda);
@@ -626,7 +733,8 @@
     return {
       forecast: bands,
       fitted: fitted,
-      resid: run.y.map((v, i) => v - fitted[i])
+      resid: run.y.map((v, i) => v - fitted[i]),
+      calibration: calibration
     };
   };
 

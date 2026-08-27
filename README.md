@@ -33,13 +33,25 @@ same every time:
 - both orientations are tried, keeping whichever yields the longer time axis, so
   a transposed sheet still works — and the layout can be overridden by hand on
   the **Data** tab;
+- **the seasonal period is found in the values when the headers don't carry a
+  calendar.** Columns headed `1, 2, 3 …` are common, and treating them as
+  aperiodic disqualifies every seasonal method and yields a flat line. The
+  detrended series is scored at every feasible period and the fundamental is
+  preferred over its harmonics, so a quarterly series reads as 4 rather than 8
+  or 12. Where the headers *do* say the data is annual, that is respected;
 - columns running newest-to-oldest are flipped back into chronological order;
 - period labels are understood in many forms — `2020-03`, `Q3 2021`, `2021Q3`,
-  `Jan-20`, `March 2020`, `2019`, `2020-W05`, `15/03/2024`, bare month names,
-  plain period numbers — and dates read from workbook cells are relabelled to
-  the detected frequency (`Q1 2019`, not `2019-01-01`);
-- numbers are coerced tolerantly: `1,234.56` and `1.234,56` both parse, as do
-  `$1,000`, `(1,200)` for negatives, `12%`, and spaced grouping;
+  `FY18 Q1`, `Q1 FY18`, `H1 2020`, `1H20`, `Jan-20`, `March 2020`, `2019`,
+  `2020-W05`, `15/03/2024`, bare month names, plain period numbers — and dates
+  read from workbook cells are relabelled to the detected frequency (`Q1 2019`,
+  not `2019-01-01`);
+- numbers are coerced tolerantly but never loosely: `1,234.56` and `1.234,56`
+  both parse, as do `$1,000`, `(1,200)` for negatives, `12%`, `EUR`/`USD` codes
+  and spaced grouping — while a label like `FY15 Q1` or `Q3 2021` is *never*
+  read as a number, which is what previously let header rows pass as data;
+- `.` versus `,` as the decimal mark is decided once for the whole table from the
+  cells that are unambiguous, so a lone `1.200` is read the same way as its
+  neighbours instead of cell by cell;
 - the seasonal frequency is inferred from the spacing of the dates, and can be
   overridden;
 - gaps are interpolated, leading/trailing blanks trimmed, and both are reported.
@@ -87,12 +99,24 @@ Where a simpler method lands within 1.5% of the leader, the simpler one is
 preferred: a difference that small is noise. When the history is too short for
 cross-validation, ranking falls back to AICc and the page says so.
 
-**Prediction intervals** come from simulation for exponential smoothing
-(bootstrapping the fitted innovations), from ψ-weights for ARIMA, from the
-regression prediction variance for the regression models, and from a
-within/between-model variance split for the combination. Under a Box–Cox
-transform, interval bounds map back exactly and the point forecast carries a
-bias correction so it remains a mean rather than a median.
+**Prediction intervals** start from simulation for exponential smoothing
+(bootstrapping the fitted innovations), ψ-weights for ARIMA, the regression
+prediction variance for the regression models, and a within/between-model
+variance split for the combination — and are then **calibrated against the
+errors the chosen method actually made on the held-out windows**.
+
+That last step matters. Textbook intervals condition on the fitted parameters as
+though they were the truth, say nothing about the model having been chosen from
+twenty candidates on the same data, and assume Gaussian tails. Measured against
+held-out data the variance is usually about right while the tails are not, so
+scaling the variance barely moves coverage — the quantile is what needs
+calibrating. The standardised out-of-sample errors are therefore read as an
+empirical quantile (split conformal, with the finite-sample order-statistic
+correction), and calibration only ever widens: evidence that a band is too wide
+is far more likely to be a thin-sample artefact than a real finding.
+
+Under a Box–Cox transform, interval bounds map back exactly and the point
+forecast carries a bias correction so it remains a mean rather than a median.
 
 **Residual diagnostics** then check whether the chosen model actually worked:
 Ljung–Box, bias, normality and variance stability, each with a plain-language
@@ -108,9 +132,32 @@ copy-to-clipboard fallback, so export is never a dead button.
 ## Development
 
 ```
-node test/run-tests.js   # 184 checks over the numerical core
+node test/run-tests.js   # 227 checks over the numerical core
+node test/backtest.js    # accuracy against held-out data (REPS=32 for a tighter estimate)
 node build.js            # rebuild dist/forecast-studio.html from src/
 ```
+
+### Measured accuracy
+
+`test/backtest.js` fits the pipeline on a training history and scores it against
+a tail it never saw, against three references fitted on exactly the same
+training data. Six synthetic worlds — quarterly infrastructure revenue, monthly
+retail, damped growth, a series with a business cycle on top of its seasonality,
+a near-random-walk price index and a slow linear trend — at 16 replications each:
+
+| | MASE |
+|---|---|
+| **Forecast Studio** | **1.144** |
+| seasonal naïve benchmark | 1.627 |
+
+29–30% better than the benchmark. Paired per replication, it is significantly
+better than auto-ARIMA alone (−0.213 ± 0.057, t = −3.8) and statistically level
+with always using the best AICc-selected ETS (−0.029 ± 0.034) — which is the
+point of a selection layer: match the best single method without knowing in
+advance which one it will be.
+
+Interval coverage across the same runs: **81.0% for the nominal 80% band, 93.2%
+for the nominal 95% band.** Before calibration these were 77.1% and 91.3%.
 
 `src/index.html` loads the modules separately for development; `build.js` inlines
 them into the single distributable file. Both behave identically.
@@ -152,3 +199,12 @@ versus stationary processes.
   price in a structural change that has not happened yet; where a structural
   break *is* detected in the history, the analysis says so and suggests
   re-running on the post-break periods.
+- Calibrated coverage is close to nominal but not exact — measured at 93.2%
+  against a nominal 95%. The residual gap is model misspecification, not
+  interval arithmetic: on the backtest world where a business cycle sits on top
+  of the seasonality, no method in the roster captures the cycle, and the
+  calibration widens the band without being able to fix the shape.
+- Period detection needs about three cycles before it is reliable. On 24 monthly
+  observations it will find 6 rather than 12, because a period of 12 leaves too
+  few observations per phase to estimate. Set the period manually when you know
+  it — the control is right there in the sidebar.

@@ -502,6 +502,89 @@
     return { trend: trend, indices: idx, multiplicative: !!multiplicative };
   };
 
+  /* ------------------------------------------------- seasonal period search */
+
+  /**
+   * Strength of a candidate seasonal period, measured directly on the data:
+   * the share of detrended variance explained by the period-m seasonal means,
+   * adjusted for the m-1 parameters that costs. Adjusting matters — without it
+   * every multiple of the true period scores at least as well as the period.
+   */
+  function periodScore(z, m) {
+    const n = z.length;
+    if (m < 2 || n < 2 * m + 2) return -Infinity;
+    const sums = new Float64Array(m), counts = new Float64Array(m);
+    for (let i = 0; i < n; i++) { sums[i % m] += z[i]; counts[i % m]++; }
+    // Every phase of the cycle needs at least two observations to mean anything.
+    for (let k = 0; k < m; k++) if (counts[k] < 2) return -Infinity;
+    let sse = 0;
+    for (let i = 0; i < n; i++) { const d = z[i] - sums[i % m] / counts[i % m]; sse += d * d; }
+    const mu = N.mean(z);
+    let sst = 0;
+    for (let i = 0; i < n; i++) { const d = z[i] - mu; sst += d * d; }
+    if (!(sst > 0)) return -Infinity;
+    const dfe = n - m, dft = n - 1;
+    if (dfe <= 1) return -Infinity;
+    return 1 - (sse / dfe) / (sst / dft);   // adjusted R^2
+  }
+  ST.periodScore = periodScore;
+
+  /**
+   * Recover the seasonal period from the observations themselves, for when the
+   * column labels carry no calendar (bare indices, unrecognised headers).
+   *
+   * The series is detrended, every feasible period is scored, and the smallest
+   * period within a whisker of the best is preferred — a series with period 4
+   * also repeats at 8 and 12, and the fundamental is the right answer.
+   *
+   * @returns {{m, score, acf, candidates}|null}
+   */
+  ST.detectPeriod = function (y, opts) {
+    opts = opts || {};
+    const n = y.length;
+    const maxM = Math.min(opts.maxM || 60, Math.floor(n / 3));
+    if (n < 12 || maxM < 2) return null;
+
+    // Detrend first: an upward trend alone explains variance at every period
+    // and would otherwise flatter long candidates.
+    const span = Math.max(7, nextOdd(Math.round(n * 0.55)));
+    const trend = ST.loess(y, Math.min(span, n), 1);
+    const z = y.map((v, i) => v - trend[i]);
+    if (!(N.variance(z) > 0)) return null;
+
+    const acf = ST.acf(z, maxM);
+    const crit = 1.96 / Math.sqrt(n);
+
+    const scored = [];
+    for (let m = 2; m <= maxM; m++) {
+      const sc = periodScore(z, m);
+      if (isFinite(sc)) scored.push({ m: m, score: sc, acf: acf[m] != null ? acf[m] : 0 });
+    }
+    if (!scored.length) return null;
+
+    const best = scored.reduce((a, b) => (b.score > a.score ? b : a));
+    const minScore = opts.minScore != null ? opts.minScore : 0.25;
+    if (best.score < minScore) return null;
+
+    // Prefer the fundamental over its harmonics: among candidates scoring
+    // within 10% of the best, take the smallest that divides the best period.
+    let chosen = best;
+    scored.forEach(function (c) {
+      if (c.m >= chosen.m) return;
+      if (c.score < best.score - Math.abs(best.score) * 0.10) return;
+      if (best.m % c.m !== 0) return;
+      chosen = c;
+    });
+
+    // A real seasonal period also shows up as positive autocorrelation at its lag.
+    if (!(chosen.acf > crit)) return null;
+
+    return {
+      m: chosen.m, score: chosen.score, acf: chosen.acf,
+      candidates: scored.slice().sort((a, b) => b.score - a.score).slice(0, 5)
+    };
+  };
+
   /* ------------------------------------------------------------- outliers */
 
   /**

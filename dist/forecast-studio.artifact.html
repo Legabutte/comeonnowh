@@ -1522,7 +1522,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
    * thousands separators (both conventions), accounting negatives and percents.
    * Returns null when the cell carries no numeric information.
    */
-  DATA.toNumber = function (v) {
+  DATA.toNumber = function (v, decimalMark) {
     if (v == null) return null;
     if (typeof v === 'number') return isFinite(v) ? v : null;
     let s = String(v).trim();
@@ -1530,15 +1530,23 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     if (NA_TOKENS.has(s.toLowerCase())) return null;
 
     let sign = 1;
+    // Strip currency marks and ISO codes, but nothing else. The old behaviour
+    // deleted every non-digit character, which turned the label "FY15 Q1" into
+    // 151 and "Q3 2021" into 32021 — letting text headers pass as data.
+    s = s.replace(/[$€£¥₺₹₽₩¤]/g, '')
+      .replace(/(?:^|\s)(?:usd|eur|gbp|jpy|try|chf|cny|sek|nok|dkk|pln|cad|aud|rub|inr|brl|mxn|krw)(?:\s|$)/gi, ' ')
+      .trim();
     // Accounting-style negatives
     if (/^\(.*\)$/.test(s)) { sign = -1; s = s.slice(1, -1).trim(); }
-    // Strip currency and unit decorations, keep digits/separators/sign/exponent
-    let percent = /%\s*$/.test(s);
-    s = s.replace(/%/g, '');
+    const percent = /%\s*$/.test(s);
+    if (percent) s = s.replace(/%\s*$/, '').trim();
+    if (/^[-+]/.test(s)) { if (s[0] === '-') sign = -sign; s = s.slice(1).trim(); }
+    if (/^[.,]\d/.test(s)) s = '0' + s;
+    // Whatever is left has to read as a number end to end: digits, grouping
+    // marks and an optional exponent, and nothing else.
+    if (!/^\d[\d.,\s  '’]*(?:[eE][-+]?\d+)?$/.test(s)) return null;
     s = s.replace(/[\s  '’]/g, '');
-    s = s.replace(/[^\d.,\-+eE]/g, '');
     if (!s || !/\d/.test(s)) return null;
-    if (/^[-+]/.test(s)) { if (s[0] === '-') sign = -sign; s = s.slice(1); }
 
     const hasDot = s.indexOf('.') >= 0, hasComma = s.indexOf(',') >= 0;
     if (hasDot && hasComma) {
@@ -1547,20 +1555,58 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       else s = s.replace(/,/g, '');
     } else if (hasComma) {
       const parts = s.split(',');
-      const grouped = parts.length > 1 && parts.slice(1).every((p) => /^\d{3}$/.test(p)) && /^\d{1,3}$/.test(parts[0]);
+      const groupShaped = parts.length > 1 && parts.slice(1).every((p) => /^\d{3}$/.test(p)) && /^\d{1,3}$/.test(parts[0]);
+      // "1,200" is grouping or decimal depending on convention; where the table
+      // as a whole has told us which, trust that over the shape of one cell.
+      const grouped = parts.length > 2 ? true
+        : groupShaped ? (decimalMark ? decimalMark === '.' : true)
+          : false;
       if (grouped) s = s.replace(/,/g, '');
       else s = s.replace(/,/g, '.');
     } else if (hasDot) {
       const parts = s.split('.');
-      // "1.234.567" is grouped, not decimal.
-      if (parts.length > 2 && parts.slice(1).every((p) => /^\d{3}$/.test(p))) s = s.replace(/\./g, '');
+      const groupShaped = parts.length > 1 && parts.slice(1).every((p) => /^\d{3}$/.test(p)) && /^\d{1,3}$/.test(parts[0]);
+      const grouped = parts.length > 2 ? groupShaped
+        : groupShaped ? (decimalMark ? decimalMark === ',' : false)
+          : false;
+      if (grouped) s = s.replace(/\./g, '');
     }
     const n = parseFloat(s);
     if (!isFinite(n)) return null;
     return sign * n * (percent ? 0.01 : 1);
   };
 
-  DATA.isNumericCell = function (v) { return DATA.toNumber(v) !== null; };
+
+  /**
+   * Infer whether the table writes decimals with "." or ",", using only the
+   * cells that say so unambiguously. Values like "1.200" are ambiguous on their
+   * own; the rest of the table usually is not.
+   * @returns {'.'|','|null}
+   */
+  DATA.detectDecimalMark = function (cells) {
+    let dot = 0, comma = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const v = cells[i];
+      if (typeof v === 'number' || v == null) continue;
+      const t = String(v).trim();
+      if (!/\d/.test(t)) continue;
+      const hasDot = t.indexOf('.') >= 0, hasComma = t.indexOf(',') >= 0;
+      if (hasDot && hasComma) {
+        // The later mark is the decimal one.
+        if (t.lastIndexOf(',') > t.lastIndexOf('.')) comma++; else dot++;
+      } else if (hasComma) {
+        if (/,\d{1,2}$/.test(t) || /,\d{4,}$/.test(t)) comma++;      // "1,5" / "1,2345"
+        else if ((t.match(/,/g) || []).length > 1) dot++;              // "1,234,567"
+      } else if (hasDot) {
+        if (/\.\d{1,2}$/.test(t) || /\.\d{4,}$/.test(t)) dot++;
+        else if ((t.match(/\./g) || []).length > 1) comma++;           // "1.234.567"
+      }
+    }
+    if (dot === comma) return null;
+    return dot > comma ? '.' : ',';
+  };
+
+  DATA.isNumericCell = function (v, d) { return DATA.toNumber(v, d) !== null; };
   DATA.isBlank = function (v) { return v == null || String(v).trim() === ''; };
 
   /* -------------------------------------------------------- period labels */
@@ -1601,6 +1647,25 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     }
     if ((m = /^W(\d{1,2})[-\s\/]?(\d{4})$/i.exec(s))) {
       return mkPeriod('week', isoWeekToDate(+m[2], +m[1]), s);
+    }
+    // Fiscal-year quarters: FY18 Q1, FY2018Q1, Q1 FY18. The FY marker is what
+    // separates these from the plain quarter forms, so they are tried first.
+    let fq = /^fy\s*(\d{2,4})[\s\-\/]*q([1-4])$/i.exec(low);
+    if (!fq) {
+      const r = /^q([1-4])[\s\-\/]*fy\s*(\d{2,4})$/i.exec(low);
+      if (r) fq = [r[0], r[2], r[1]];
+    }
+    if (fq) {
+      let fy = +fq[1]; const fqn = +fq[2];
+      if (fy < 100) fy += fy < 70 ? 2000 : 1900;
+      return mkPeriod('quarter', new Date(Date.UTC(fy, (fqn - 1) * 3, 1)), s, { year: fy, q: fqn, fiscal: true });
+    }
+    // Half-years: H1 2020 / 2020 H1 / 1H20
+    if ((m = /^(?:h([12])[-\s\/]?(\d{2,4})|(\d{4})[-\s\/]?h([12])|([12])h(\d{2,4}))$/i.exec(low.replace(/\s/g, '')))) {
+      const half = +(m[1] || m[4] || m[5]);
+      let hy = +(m[2] || m[3] || m[6]);
+      if (hy < 100) hy += hy < 70 ? 2000 : 1900;
+      return mkPeriod('half', new Date(Date.UTC(hy, (half - 1) * 6, 1)), s, { year: hy, half: half });
     }
     // Quarter: Q1 2020 / 2020 Q1 / 2020Q1 / 1Q20
     if ((m = /^(?:q([1-4])[-\s\/]?(\d{2,4})|(\d{4})[-\s\/]?q([1-4])|([1-4])q(\d{2,4}))$/i.exec(low.replace(/\s/g, '')))) {
@@ -1664,6 +1729,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
 
   const FREQ_TABLE = {
     year: { m: 1, unit: 'year', name: 'Yearly' },
+    half: { m: 2, unit: 'half', name: 'Half-yearly' },
     quarter: { m: 4, unit: 'quarter', name: 'Quarterly' },
     month: { m: 12, unit: 'month', name: 'Monthly' },
     monthname: { m: 12, unit: 'month', name: 'Monthly' },
@@ -1688,6 +1754,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       const med = deltas[Math.floor(deltas.length / 2)];
       if (med > 0) {
         if (med >= 300 && med <= 400) return Object.assign({}, FREQ_TABLE.year, { medianDays: med });
+        if (med >= 165 && med < 200) return Object.assign({}, FREQ_TABLE.half, { medianDays: med });
         if (med >= 80 && med < 100) return Object.assign({}, FREQ_TABLE.quarter, { medianDays: med });
         if (med >= 26 && med < 36) return Object.assign({}, FREQ_TABLE.month, { medianDays: med });
         if (med >= 12 && med < 17) return { m: 26, unit: 'fortnight', name: 'Fortnightly', medianDays: med };
@@ -1708,6 +1775,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     const d = new Date(date.getTime());
     switch (unit) {
       case 'year': d.setUTCFullYear(d.getUTCFullYear() + n); break;
+      case 'half': d.setUTCMonth(d.getUTCMonth() + 6 * n); break;
       case 'quarter': d.setUTCMonth(d.getUTCMonth() + 3 * n); break;
       case 'month': d.setUTCMonth(d.getUTCMonth() + n); break;
       case 'fortnight': d.setUTCDate(d.getUTCDate() + 14 * n); break;
@@ -1727,6 +1795,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     const y = date.getUTCFullYear(), mo = date.getUTCMonth(), da = date.getUTCDate();
     switch (unit) {
       case 'year': return String(y);
+      case 'half': return 'H' + (mo < 6 ? 1 : 2) + ' ' + y;
       case 'quarter': return 'Q' + (Math.floor(mo / 3) + 1) + ' ' + y;
       case 'month': return MON_ABBR[mo] + ' ' + y;
       case 'week': case 'fortnight': return y + '-' + String(mo + 1).padStart(2, '0') + '-' + String(da).padStart(2, '0');
@@ -1813,9 +1882,16 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     }
 
     /* --- 2. label columns: leading columns that hold text, not values --- */
+    // Decide "." vs "," once for the whole table, from the cells that are
+    // unambiguous, so a lone "1.200" is read the same way as its neighbours.
+    const sampleCells = [];
+    for (let r = headerRow + 1; r < nRows; r++) for (let c = 0; c < nCols; c++) sampleCells.push(grid[r][c]);
+    const decimalMark = DATA.detectDecimalMark(sampleCells);
+    const isNum = (v) => DATA.toNumber(v, decimalMark) !== null;
+
     const dataRowCandidates = [];
     for (let r = headerRow + 1; r < nRows; r++) {
-      const numericCount = grid[r].filter(DATA.isNumericCell).length;
+      const numericCount = grid[r].filter(isNum).length;
       if (numericCount >= 2) dataRowCandidates.push(r);
     }
     if (!dataRowCandidates.length) throw new Error('No rows with numeric values were found beneath the header row.');
@@ -1828,7 +1904,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
         dataRowCandidates.forEach(function (r) {
           if (DATA.isBlank(grid[r][c])) return;
           filled++;
-          if (DATA.isNumericCell(grid[r][c])) numeric++;
+          if (isNum(grid[r][c])) numeric++;
         });
         const textish = filled === 0 || numeric / filled < 0.4;
         if (textish) labelCols = c + 1; else break;
@@ -1896,7 +1972,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       const nameParts = [];
       for (let c = 0; c < labelCols; c++) if (!DATA.isBlank(grid[r][c])) nameParts.push(String(grid[r][c]).trim());
       const name = nameParts.join(' · ') || 'Series ' + (series.length + 1);
-      const values = valueCols.map((c) => DATA.toNumber(grid[r][c]));
+      const values = valueCols.map((c) => DATA.toNumber(grid[r][c], decimalMark));
       const present = values.filter((v) => v !== null).length;
       if (present < 3) return;
       series.push({
@@ -1920,7 +1996,10 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       periods: finalPeriods,
       freq: freq,
       warnings: warnings,
-      detection: { headerRow: headerRow, labelCols: labelCols, nRows: nRows, nCols: nCols, reversed: reversed },
+      detection: {
+        headerRow: headerRow, labelCols: labelCols, nRows: nRows, nCols: nCols,
+        reversed: reversed, decimalMark: decimalMark
+      },
       grid: grid
     };
   };
@@ -2468,6 +2547,89 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     if (multiplicative) { const mu = N.mean(idx); if (mu > 0) for (let s = 0; s < m; s++) idx[s] /= mu; }
     else { const mu = N.mean(idx); for (let s = 0; s < m; s++) idx[s] -= mu; }
     return { trend: trend, indices: idx, multiplicative: !!multiplicative };
+  };
+
+  /* ------------------------------------------------- seasonal period search */
+
+  /**
+   * Strength of a candidate seasonal period, measured directly on the data:
+   * the share of detrended variance explained by the period-m seasonal means,
+   * adjusted for the m-1 parameters that costs. Adjusting matters — without it
+   * every multiple of the true period scores at least as well as the period.
+   */
+  function periodScore(z, m) {
+    const n = z.length;
+    if (m < 2 || n < 2 * m + 2) return -Infinity;
+    const sums = new Float64Array(m), counts = new Float64Array(m);
+    for (let i = 0; i < n; i++) { sums[i % m] += z[i]; counts[i % m]++; }
+    // Every phase of the cycle needs at least two observations to mean anything.
+    for (let k = 0; k < m; k++) if (counts[k] < 2) return -Infinity;
+    let sse = 0;
+    for (let i = 0; i < n; i++) { const d = z[i] - sums[i % m] / counts[i % m]; sse += d * d; }
+    const mu = N.mean(z);
+    let sst = 0;
+    for (let i = 0; i < n; i++) { const d = z[i] - mu; sst += d * d; }
+    if (!(sst > 0)) return -Infinity;
+    const dfe = n - m, dft = n - 1;
+    if (dfe <= 1) return -Infinity;
+    return 1 - (sse / dfe) / (sst / dft);   // adjusted R^2
+  }
+  ST.periodScore = periodScore;
+
+  /**
+   * Recover the seasonal period from the observations themselves, for when the
+   * column labels carry no calendar (bare indices, unrecognised headers).
+   *
+   * The series is detrended, every feasible period is scored, and the smallest
+   * period within a whisker of the best is preferred — a series with period 4
+   * also repeats at 8 and 12, and the fundamental is the right answer.
+   *
+   * @returns {{m, score, acf, candidates}|null}
+   */
+  ST.detectPeriod = function (y, opts) {
+    opts = opts || {};
+    const n = y.length;
+    const maxM = Math.min(opts.maxM || 60, Math.floor(n / 3));
+    if (n < 12 || maxM < 2) return null;
+
+    // Detrend first: an upward trend alone explains variance at every period
+    // and would otherwise flatter long candidates.
+    const span = Math.max(7, nextOdd(Math.round(n * 0.55)));
+    const trend = ST.loess(y, Math.min(span, n), 1);
+    const z = y.map((v, i) => v - trend[i]);
+    if (!(N.variance(z) > 0)) return null;
+
+    const acf = ST.acf(z, maxM);
+    const crit = 1.96 / Math.sqrt(n);
+
+    const scored = [];
+    for (let m = 2; m <= maxM; m++) {
+      const sc = periodScore(z, m);
+      if (isFinite(sc)) scored.push({ m: m, score: sc, acf: acf[m] != null ? acf[m] : 0 });
+    }
+    if (!scored.length) return null;
+
+    const best = scored.reduce((a, b) => (b.score > a.score ? b : a));
+    const minScore = opts.minScore != null ? opts.minScore : 0.25;
+    if (best.score < minScore) return null;
+
+    // Prefer the fundamental over its harmonics: among candidates scoring
+    // within 10% of the best, take the smallest that divides the best period.
+    let chosen = best;
+    scored.forEach(function (c) {
+      if (c.m >= chosen.m) return;
+      if (c.score < best.score - Math.abs(best.score) * 0.10) return;
+      if (best.m % c.m !== 0) return;
+      chosen = c;
+    });
+
+    // A real seasonal period also shows up as positive autocorrelation at its lag.
+    if (!(chosen.acf > crit)) return null;
+
+    return {
+      m: chosen.m, score: chosen.score, acf: chosen.acf,
+      candidates: scored.slice().sort((a, b) => b.score - a.score).slice(0, 5)
+    };
   };
 
   /* ------------------------------------------------------------- outliers */
@@ -3954,7 +4116,10 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       // formed exactly the way the combination model itself forms it.
       perFold.push({
         origin: fold.origin, pred: predO, actual: actualO,
-        predT: fc.mean, scale: scale.value
+        predT: fc.mean, scale: scale.value,
+        // `actual` is still on the modelling scale here, so this is the error
+        // the model's own standard errors are supposed to describe.
+        errT: actual.map((a, i) => a - fc.mean[i])
       });
       for (let i = 0; i < actualO.length; i++) {
         actualAll.push(actualO[i]);
@@ -4005,6 +4170,63 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     };
   };
 
+
+  /* ------------------------------------------------- interval calibration */
+
+  /**
+   * Turn the rolling-origin errors into the interval half-widths the model
+   * should actually be quoting, one multiplier per confidence level.
+   *
+   * Analytic intervals condition on the fitted parameters as if they were the
+   * truth, say nothing about this model having been chosen from twenty
+   * candidates on the same data, and assume Gaussian tails. Measured against
+   * held-out data the variance usually turns out about right while the tails do
+   * not, so scaling the variance barely moves coverage — the quantile is what
+   * needs calibrating.
+   *
+   * This is split-conformal calibration: standardise each out-of-sample error by
+   * the standard error predicted for its horizon, then read the empirical
+   * quantile of |z| straight off those numbers. Taking the ceil((n+1)(1-a))-th
+   * order statistic is the standard finite-sample correction, and it errs
+   * towards wider rather than narrower.
+   *
+   * @returns {{levels:Object, n:number, raw:Object}} multipliers on the
+   *          Gaussian half-width, keyed by level
+   */
+  SEL.calibrateIntervals = function (folds, sdCurve, levels) {
+    const out = { levels: {}, n: 0, raw: {} };
+    levels.forEach(function (lv) { out.levels[lv] = 1; out.raw[lv] = 1; });
+    if (!folds || !sdCurve || !sdCurve.length) return out;
+
+    const z = [];
+    folds.forEach(function (f) {
+      if (!f || !f.errT) return;
+      for (let h = 0; h < f.errT.length; h++) {
+        const sd = sdCurve[Math.min(h, sdCurve.length - 1)];
+        if (!(sd > 0) || !isFinite(f.errT[h])) continue;
+        z.push(Math.abs(f.errT[h]) / sd);
+      }
+    });
+    out.n = z.length;
+    if (z.length < 10) return out;          // too little evidence to recalibrate
+    z.sort((a, b) => a - b);
+
+    levels.forEach(function (lv) {
+      const alpha = 1 - lv / 100;
+      // Conformal order statistic; falls back to the largest observed |z|.
+      const idx = Math.ceil((z.length + 1) * (1 - alpha)) - 1;
+      const q = idx >= z.length ? z[z.length - 1] : z[Math.max(0, idx)];
+      const zNominal = Z[lv] || 1.96;
+      out.raw[lv] = q / zNominal;
+      // Calibration only ever widens. The analytic band is already the
+      // optimistic case — it ignores parameter and model-selection uncertainty —
+      // so evidence that it is too wide is far more likely to be a thin-sample
+      // artefact than a real finding, and narrowing on it is the failure that costs.
+      out.levels[lv] = N.clamp(q / zNominal, 1, 4);
+    });
+    return out;
+  };
+
   /* ------------------------------------------------------ prediction bands */
 
   const Z = { 50: 0.674490, 80: 1.281552, 90: 1.644854, 95: 1.959964, 99: 2.575829 };
@@ -4013,20 +4235,27 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
    * Convert a model's forecast output into point forecasts plus interval
    * bands, from either analytic standard errors or simulated paths.
    */
-  SEL.buildIntervals = function (fc, levels, floorAtZero) {
+  SEL.buildIntervals = function (fc, levels, floorAtZero, widenByLevel) {
     levels = levels || [80, 95];
+    const widthOf = function (lv) {
+      const v = widenByLevel && widenByLevel[lv];
+      return v > 0 ? v : 1;
+    };
     const out = { mean: fc.mean.slice(), levels: {} };
     levels.forEach(function (lv) {
       const lower = [], upper = [];
+      const k = widthOf(lv);
       for (let i = 0; i < fc.mean.length; i++) {
         if (fc.paths && fc.paths.length >= 50) {
           const col = fc.paths.map((p) => p[i]).filter(isFinite).sort((a, b) => a - b);
           const lo = N.quantile(col, (1 - lv / 100) / 2);
           const hi = N.quantile(col, 1 - (1 - lv / 100) / 2);
-          lower.push(lo); upper.push(hi);
+          const mid = fc.mean[i];
+          lower.push(mid + (lo - mid) * k);
+          upper.push(mid + (hi - mid) * k);
         } else {
           const z = Z[lv] || 1.96;
-          const sd = fc.sd ? fc.sd[i] : 0;
+          const sd = (fc.sd ? fc.sd[i] : 0) * k;
           lower.push(fc.mean[i] - z * sd);
           upper.push(fc.mean[i] + z * sd);
         }
@@ -4053,6 +4282,14 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
    */
   SEL.run = async function (yRaw, m, opts) {
     opts = opts || {};
+    // Defence in depth: a caller that hands over m = 1 for a series that plainly
+    // repeats would get only non-seasonal methods and a flat forecast. Look for
+    // the period in the values before concluding there isn't one.
+    let periodFromData = null;
+    if (!(m >= 2) && opts.detectPeriod !== false) {
+      try { periodFromData = ST.detectPeriod(yRaw); } catch (e) { periodFromData = null; }
+      if (periodFromData) m = periodFromData.m;
+    }
     const horizon = Math.max(1, opts.horizon || 12);
     const levels = opts.levels || [80, 95];
     const progress = opts.progress || function () {};
@@ -4149,6 +4386,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       // Average the fold-level predictions so the combination is scored honestly.
       const scaledAbs = [], scaledSq = [], actualAll = [], predAll = [];
       const memberErrors = top.map(() => []);
+      const ensembleFolds = [];
       let usable = 0;
       plan.folds.forEach(function (fold, fi) {
         const preds = top.map((t) => (t.cv.folds[fi] ? t.cv.folds[fi].predT : null));
@@ -4158,9 +4396,17 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
         const actual = top[0].cv.folds[fi].actual;
         // Members are averaged on the modelling scale, then mapped back once —
         // exactly what the combination model does when it forecasts.
-        const combinedBack = back(preds[0].map(function (_, i) {
-          return N.mean(preds.map((pr) => pr[i]));
-        }));
+        const combinedT = preds[0].map(function (_, i) { return N.mean(preds.map((pr) => pr[i])); });
+        const combinedBack = back(combinedT);
+        const actualT = top[0].cv.folds[fi].actual.map(function (_, i) {
+          // rebuild the modelling-scale actual from the member fold record
+          return top[0].cv.folds[fi].errT[i] + top[0].cv.folds[fi].predT[i];
+        });
+        ensembleFolds.push({
+          origin: fold.origin, predT: combinedT,
+          errT: combinedT.map((v, i) => actualT[i] - v),
+          scale: top[0].cv.folds[fi].scale
+        });
         for (let i = 0; i < actual.length; i++) {
           const p = combinedBack[i];
           const e = actual[i] - p;
@@ -4222,7 +4468,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
             ok: true, nFolds: usable, failures: 0,
             mase: N.mean(scaledAbs), rmsse: Math.sqrt(N.mean(scaledSq)),
             mae: raw.mae, rmse: raw.rmse, mape: raw.mape, smape: raw.smape, me: raw.me,
-            nPoints: scaledAbs.length, horizonProfile: [], folds: []
+            nPoints: scaledAbs.length, horizonProfile: [], folds: ensembleFolds
           },
           inSample: null,
           k: members.reduce((a, mm) => a + mm.k, 0),
@@ -4272,7 +4518,11 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
 
     /* --- final forecast from the winner ------------------------------- */
     const rawFc = winner.model.forecast(horizon, true);
-    let bands = SEL.buildIntervals(rawFc, levels, lambda === null && floorAtZero);
+    const sdCurve = rawFc.sd ? rawFc.sd : sdFromPaths(rawFc);
+    const calibration = winner.cv
+      ? SEL.calibrateIntervals(winner.cv.folds, sdCurve, levels)
+      : { levels: {}, n: 0, raw: {} };
+    let bands = SEL.buildIntervals(rawFc, levels, lambda === null && floorAtZero, calibration.levels);
 
     // Undo the transform on the original scale (quantiles map through exactly).
     let fittedOriginal = winner.model.fitted.slice();
@@ -4310,17 +4560,36 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       },
       fitted: fittedOriginal,
       resid: residOriginal,
+      periodFromData: periodFromData,
       etsSearch: { best: etsBestFull, spec: etsSpec, considered: cands.length },
       arimaSearch: { best: arimaBestFull, order: arimaOrder, considered: arimaBestFull ? arimaBestFull.searchSize : 0 },
-      scale: SEL.scaleFactor(yRaw, m)
+      scale: SEL.scaleFactor(yRaw, m),
+      calibration: calibration
     };
   };
+
+  /** Standard deviation by horizon, recovered from simulated paths. */
+  function sdFromPaths(fc) {
+    if (!fc.paths || !fc.paths.length) return null;
+    const h = fc.mean.length, out = [];
+    for (let i = 0; i < h; i++) {
+      const col = fc.paths.map((p) => p[i]).filter(isFinite);
+      out.push(col.length > 2 ? N.sd(col) : 0);
+    }
+    return out;
+  }
+  SEL.sdFromPaths = sdFromPaths;
 
   /** Refit the pipeline output for a different method chosen by the user. */
   SEL.forecastWith = function (run, result, horizon, levels) {
     const floorAtZero = N.min(run.y) >= 0;
     const rawFc = result.model.forecast(horizon, true);
-    let bands = SEL.buildIntervals(rawFc, levels || run.levels, run.lambda === null && floorAtZero);
+    const sdCurve = rawFc.sd ? rawFc.sd : sdFromPaths(rawFc);
+    const lv = levels || run.levels;
+    const calibration = result.cv
+      ? SEL.calibrateIntervals(result.cv.folds, sdCurve, lv)
+      : { levels: {}, n: 0, raw: {} };
+    let bands = SEL.buildIntervals(rawFc, lv, run.lambda === null && floorAtZero, calibration.levels);
     if (run.lambda !== null) {
       const s2 = result.model.sigma2;
       const backMean = ST.invBoxCox(bands.mean, run.lambda);
@@ -4342,7 +4611,8 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     return {
       forecast: bands,
       fitted: fitted,
-      resid: run.y.map((v, i) => v - fitted[i])
+      resid: run.y.map((v, i) => v - fitted[i]),
+      calibration: calibration
     };
   };
 
@@ -4623,6 +4893,14 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       addFinding('info', 'No seasonal frequency to test',
         'The period labels do not imply a repeating cycle (or the frequency is yearly), so the analysis treats the ' +
         'series as non-seasonal. If you know the data has a cycle, set the seasonal period manually.', 'seasonality');
+    }
+
+    if (meta.periodSource === 'data' && meta.periodDetection) {
+      addFinding('key', 'Repeating cycle of ' + m + ' periods found in the data',
+        'The column headers carry no calendar, so the period was recovered from the values themselves: a cycle of ' + m +
+        ' explains ' + Math.round(meta.periodDetection.score * 100) + '% of the variation left after the trend is removed, ' +
+        'and the autocorrelation at lag ' + m + ' is ' + meta.periodDetection.acf.toFixed(2) + '. Seasonal methods are ' +
+        'therefore in the comparison. If you know the real period, set it in the sidebar rather than relying on this.', 'seasonality');
     }
 
     // --- persistence / stationarity
@@ -5817,6 +6095,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     state.analysis = null;
     state.activeModelId = 'auto';
     state.autoFlipped = false;
+    state.periodCache = null;
     if (!state.rawGrid) return;
     const opts = {
       headerRow: state.headerRow == null ? undefined : state.headerRow,
@@ -5864,19 +6143,56 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     return state.dataset.series.find((s) => s.id === state.seriesId) || state.dataset.series[0];
   }
 
+  /**
+   * Recover the seasonal period from the numbers when the column headers carry
+   * no calendar at all. Headers reading 1, 2, 3 … used to leave the period at 1,
+   * which silently disqualified every seasonal method and produced a flat line
+   * no matter which model was chosen.
+   *
+   * Only for genuinely unlabelled columns: headers that say "2019, 2020, 2021"
+   * mean annual data, and m = 1 is the right answer there.
+   */
+  function detectedPeriod() {
+    if (!state.dataset || state.dataset.freq.unit !== 'index') return null;
+    const s = activeSeries();
+    if (!s) return null;
+    if (state.periodCache && state.periodCache.id === s.id) return state.periodCache.value;
+    const prep = DATA.prepareSeries(s.values);
+    let value = null;
+    if (prep.values.length >= 12) {
+      try { value = ST.detectPeriod(prep.values); } catch (e) { value = null; }
+    }
+    state.periodCache = { id: s.id, value: value };
+    return value;
+  }
+
   function seasonalPeriod() {
     const f = state.settings.frequency;
-    if (f === 'auto') return state.dataset ? state.dataset.freq.m : 1;
     if (f === 'custom') return Math.max(1, Math.round(state.settings.customM));
-    return parseInt(f, 10) || 1;
+    if (f !== 'auto') return parseInt(f, 10) || 1;
+    const labelM = state.dataset ? state.dataset.freq.m : 1;
+    if (labelM >= 2) return labelM;
+    const det = detectedPeriod();
+    return det ? det.m : 1;
+  }
+
+  /** Where the seasonal period came from: 'labels', 'data' or 'manual'. */
+  function periodSource() {
+    if (state.settings.frequency !== 'auto') return 'manual';
+    const labelM = state.dataset ? state.dataset.freq.m : 1;
+    if (labelM >= 2) return 'labels';
+    return detectedPeriod() ? 'data' : 'labels';
   }
 
   function frequencyMeta() {
     const base = state.dataset ? state.dataset.freq : { m: 1, unit: 'index', name: 'Unlabelled periods' };
     const m = seasonalPeriod();
     if (m === base.m) return base;
-    const named = { 1: 'Yearly', 4: 'Quarterly', 7: 'Daily', 12: 'Monthly', 24: 'Hourly', 52: 'Weekly' };
-    return Object.assign({}, base, { m: m, name: named[m] || ('Cycle of ' + m) });
+    const named = { 2: 'Half-yearly', 4: 'Quarterly', 7: 'Daily', 12: 'Monthly', 24: 'Hourly', 52: 'Weekly' };
+    const name = periodSource() === 'data'
+      ? 'Repeating cycle of ' + m
+      : (named[m] || ('Cycle of ' + m));
+    return Object.assign({}, base, { m: m, name: name });
   }
 
   /** The cleaned series plus its aligned period labels. */
@@ -5913,7 +6229,8 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     if (!p) { state.analysis = null; return; }
     state.analysis = INS.analyse(p.values, p.m, {
       periods: p.periods, freq: p.freq, name: p.name,
-      imputed: p.imputed, trimmed: p.trimmed
+      imputed: p.imputed, trimmed: p.trimmed,
+      periodSource: periodSource(), periodDetection: detectedPeriod()
     });
   }
 
@@ -5965,12 +6282,15 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     if (r === state.run.winner) {
       return {
         forecast: state.run.forecast, fitted: state.run.fitted, resid: state.run.resid,
-        residModel: r.model.resid, result: r
+        residModel: r.model.resid, result: r, calibration: state.run.calibration
       };
     }
     const levels = state.settings.levels.split(',').map(Number);
     const alt = SELECT.forecastWith(state.run, r, state.settings.horizon, levels);
-    return { forecast: alt.forecast, fitted: alt.fitted, resid: alt.resid, residModel: r.model.resid, result: r };
+    return {
+      forecast: alt.forecast, fitted: alt.fitted, resid: alt.resid,
+      residModel: r.model.resid, result: r, calibration: alt.calibration
+    };
   }
 
   /* ============================================================ RENDER */
@@ -6045,10 +6365,12 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       h += '<div class="field">' +
         '<div class="field-label"><span>Seasonal period</span><span class="muted">m = ' + m + '</span></div>' +
         '<select class="select" id="freq-select">' +
-        ['auto', '1', '4', '12', '7', '52', '24', 'custom'].map(function (v) {
+        ['auto', '1', '2', '4', '12', '7', '52', '24', 'custom'].map(function (v) {
           const labels = {
-            auto: 'Automatic (' + (ds.freq.name) + ', m = ' + ds.freq.m + ')',
-            1: 'None / yearly (m = 1)', 4: 'Quarterly (m = 4)', 12: 'Monthly (m = 12)',
+            auto: 'Automatic (' + (periodSource() === 'data'
+              ? 'detected from the data, m = ' + m
+              : ds.freq.name + ', m = ' + ds.freq.m) + ')',
+            1: 'None / yearly (m = 1)', 2: 'Half-yearly (m = 2)', 4: 'Quarterly (m = 4)', 12: 'Monthly (m = 12)',
             7: 'Daily, weekly cycle (m = 7)', 52: 'Weekly (m = 52)', 24: 'Hourly (m = 24)',
             custom: 'Custom…'
           };
@@ -6061,7 +6383,13 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
         (p && m >= 2 && p.values.length < 2 * m
           ? '<div class="field-hint" style="color:var(--warning)">Only ' + p.values.length + ' points for a cycle of ' + m +
             ' — seasonal models need at least ' + (2 * m) + '. They will be skipped.</div>'
-          : '') +
+          : periodSource() === 'data'
+            ? '<div class="field-hint">The column headers carry no calendar, so the repeating cycle of <b>' + m +
+              '</b> was found in the values themselves. Override it here if you know the real period.</div>'
+            : (state.settings.frequency === 'auto' && m === 1 && ds.freq.unit === 'index'
+              ? '<div class="field-hint" style="color:var(--warning)">No repeating cycle was found in the data and the headers ' +
+                'carry no calendar, so forecasts will be non-seasonal. If you know the period, set it here.</div>'
+              : '')) +
         '</div>';
 
       h += '<div class="field">' +
@@ -6628,6 +6956,9 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       bits.push('The history is too short for rolling-origin validation, so methods were ranked by corrected Akaike information criterion (AICc) on the full sample instead. Treat the comparison as indicative.');
     }
     if (isFinite(r.aicc)) bits.push('AICc is ' + r.aicc.toFixed(1) + ' with ' + Math.round(r.k) + ' estimated parameters.');
+    if (run.periodFromData || periodSource() === 'data') {
+      bits.push('The seasonal period of ' + run.m + ' was recovered from the values themselves, because the column headers carry no calendar.');
+    }
     if (run.lambda !== null) {
       bits.push('The series was fitted on a Box–Cox transformed scale (λ = ' + run.lambda.toFixed(2) +
         ') to stabilise the variance, and the forecast has been mapped back with a bias correction.');
@@ -6644,6 +6975,18 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     const bits = [];
     bits.push('The line is the expected value; the shaded bands are where the actual outcome should fall ' +
       levels.join('% and ') + '% of the time if the model is right about the pattern <em>and</em> nothing changes structurally.');
+    const cal = af.calibration;
+    if (cal && cal.n >= 10) {
+      const widened = levels.filter((lv) => cal.levels[lv] > 1.005);
+      bits.push(widened.length
+        ? 'The bands are not the textbook formula: they were calibrated against the <strong>' + cal.n + '</strong> errors this ' +
+          'method actually made on held-out windows, which widened the ' + widened.join('% and ') + '% band' +
+          (widened.length > 1 ? 's' : '') + ' by ' +
+          widened.map((lv) => Math.round((cal.levels[lv] - 1) * 100) + '%').join(' and ') +
+          '. Textbook intervals assume the fitted parameters are the truth, ignore that this model was chosen from twenty ' +
+          'candidates on the same data, and assume Gaussian tails — all of which make them too narrow.'
+        : 'The bands were checked against the ' + cal.n + ' errors this method made on held-out windows and needed no widening.');
+    }
     bits.push('At one period ahead the ' + wide + '% band spans <strong>' + CH.fullFormat(w1) + '</strong>; by period ' +
       af.forecast.mean.length + ' it spans <strong>' + CH.fullFormat(wN) + '</strong>' +
       (wN > w1 * 1.2 ? ' — uncertainty compounds the further out you look, which is why long horizons carry wide bands.' : '.'));

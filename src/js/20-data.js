@@ -74,7 +74,7 @@
    * thousands separators (both conventions), accounting negatives and percents.
    * Returns null when the cell carries no numeric information.
    */
-  DATA.toNumber = function (v) {
+  DATA.toNumber = function (v, decimalMark) {
     if (v == null) return null;
     if (typeof v === 'number') return isFinite(v) ? v : null;
     let s = String(v).trim();
@@ -82,15 +82,23 @@
     if (NA_TOKENS.has(s.toLowerCase())) return null;
 
     let sign = 1;
+    // Strip currency marks and ISO codes, but nothing else. The old behaviour
+    // deleted every non-digit character, which turned the label "FY15 Q1" into
+    // 151 and "Q3 2021" into 32021 — letting text headers pass as data.
+    s = s.replace(/[$€£¥₺₹₽₩¤]/g, '')
+      .replace(/(?:^|\s)(?:usd|eur|gbp|jpy|try|chf|cny|sek|nok|dkk|pln|cad|aud|rub|inr|brl|mxn|krw)(?:\s|$)/gi, ' ')
+      .trim();
     // Accounting-style negatives
     if (/^\(.*\)$/.test(s)) { sign = -1; s = s.slice(1, -1).trim(); }
-    // Strip currency and unit decorations, keep digits/separators/sign/exponent
-    let percent = /%\s*$/.test(s);
-    s = s.replace(/%/g, '');
+    const percent = /%\s*$/.test(s);
+    if (percent) s = s.replace(/%\s*$/, '').trim();
+    if (/^[-+]/.test(s)) { if (s[0] === '-') sign = -sign; s = s.slice(1).trim(); }
+    if (/^[.,]\d/.test(s)) s = '0' + s;
+    // Whatever is left has to read as a number end to end: digits, grouping
+    // marks and an optional exponent, and nothing else.
+    if (!/^\d[\d.,\s  '’]*(?:[eE][-+]?\d+)?$/.test(s)) return null;
     s = s.replace(/[\s  '’]/g, '');
-    s = s.replace(/[^\d.,\-+eE]/g, '');
     if (!s || !/\d/.test(s)) return null;
-    if (/^[-+]/.test(s)) { if (s[0] === '-') sign = -sign; s = s.slice(1); }
 
     const hasDot = s.indexOf('.') >= 0, hasComma = s.indexOf(',') >= 0;
     if (hasDot && hasComma) {
@@ -99,20 +107,58 @@
       else s = s.replace(/,/g, '');
     } else if (hasComma) {
       const parts = s.split(',');
-      const grouped = parts.length > 1 && parts.slice(1).every((p) => /^\d{3}$/.test(p)) && /^\d{1,3}$/.test(parts[0]);
+      const groupShaped = parts.length > 1 && parts.slice(1).every((p) => /^\d{3}$/.test(p)) && /^\d{1,3}$/.test(parts[0]);
+      // "1,200" is grouping or decimal depending on convention; where the table
+      // as a whole has told us which, trust that over the shape of one cell.
+      const grouped = parts.length > 2 ? true
+        : groupShaped ? (decimalMark ? decimalMark === '.' : true)
+          : false;
       if (grouped) s = s.replace(/,/g, '');
       else s = s.replace(/,/g, '.');
     } else if (hasDot) {
       const parts = s.split('.');
-      // "1.234.567" is grouped, not decimal.
-      if (parts.length > 2 && parts.slice(1).every((p) => /^\d{3}$/.test(p))) s = s.replace(/\./g, '');
+      const groupShaped = parts.length > 1 && parts.slice(1).every((p) => /^\d{3}$/.test(p)) && /^\d{1,3}$/.test(parts[0]);
+      const grouped = parts.length > 2 ? groupShaped
+        : groupShaped ? (decimalMark ? decimalMark === ',' : false)
+          : false;
+      if (grouped) s = s.replace(/\./g, '');
     }
     const n = parseFloat(s);
     if (!isFinite(n)) return null;
     return sign * n * (percent ? 0.01 : 1);
   };
 
-  DATA.isNumericCell = function (v) { return DATA.toNumber(v) !== null; };
+
+  /**
+   * Infer whether the table writes decimals with "." or ",", using only the
+   * cells that say so unambiguously. Values like "1.200" are ambiguous on their
+   * own; the rest of the table usually is not.
+   * @returns {'.'|','|null}
+   */
+  DATA.detectDecimalMark = function (cells) {
+    let dot = 0, comma = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const v = cells[i];
+      if (typeof v === 'number' || v == null) continue;
+      const t = String(v).trim();
+      if (!/\d/.test(t)) continue;
+      const hasDot = t.indexOf('.') >= 0, hasComma = t.indexOf(',') >= 0;
+      if (hasDot && hasComma) {
+        // The later mark is the decimal one.
+        if (t.lastIndexOf(',') > t.lastIndexOf('.')) comma++; else dot++;
+      } else if (hasComma) {
+        if (/,\d{1,2}$/.test(t) || /,\d{4,}$/.test(t)) comma++;      // "1,5" / "1,2345"
+        else if ((t.match(/,/g) || []).length > 1) dot++;              // "1,234,567"
+      } else if (hasDot) {
+        if (/\.\d{1,2}$/.test(t) || /\.\d{4,}$/.test(t)) dot++;
+        else if ((t.match(/\./g) || []).length > 1) comma++;           // "1.234.567"
+      }
+    }
+    if (dot === comma) return null;
+    return dot > comma ? '.' : ',';
+  };
+
+  DATA.isNumericCell = function (v, d) { return DATA.toNumber(v, d) !== null; };
   DATA.isBlank = function (v) { return v == null || String(v).trim() === ''; };
 
   /* -------------------------------------------------------- period labels */
@@ -153,6 +199,25 @@
     }
     if ((m = /^W(\d{1,2})[-\s\/]?(\d{4})$/i.exec(s))) {
       return mkPeriod('week', isoWeekToDate(+m[2], +m[1]), s);
+    }
+    // Fiscal-year quarters: FY18 Q1, FY2018Q1, Q1 FY18. The FY marker is what
+    // separates these from the plain quarter forms, so they are tried first.
+    let fq = /^fy\s*(\d{2,4})[\s\-\/]*q([1-4])$/i.exec(low);
+    if (!fq) {
+      const r = /^q([1-4])[\s\-\/]*fy\s*(\d{2,4})$/i.exec(low);
+      if (r) fq = [r[0], r[2], r[1]];
+    }
+    if (fq) {
+      let fy = +fq[1]; const fqn = +fq[2];
+      if (fy < 100) fy += fy < 70 ? 2000 : 1900;
+      return mkPeriod('quarter', new Date(Date.UTC(fy, (fqn - 1) * 3, 1)), s, { year: fy, q: fqn, fiscal: true });
+    }
+    // Half-years: H1 2020 / 2020 H1 / 1H20
+    if ((m = /^(?:h([12])[-\s\/]?(\d{2,4})|(\d{4})[-\s\/]?h([12])|([12])h(\d{2,4}))$/i.exec(low.replace(/\s/g, '')))) {
+      const half = +(m[1] || m[4] || m[5]);
+      let hy = +(m[2] || m[3] || m[6]);
+      if (hy < 100) hy += hy < 70 ? 2000 : 1900;
+      return mkPeriod('half', new Date(Date.UTC(hy, (half - 1) * 6, 1)), s, { year: hy, half: half });
     }
     // Quarter: Q1 2020 / 2020 Q1 / 2020Q1 / 1Q20
     if ((m = /^(?:q([1-4])[-\s\/]?(\d{2,4})|(\d{4})[-\s\/]?q([1-4])|([1-4])q(\d{2,4}))$/i.exec(low.replace(/\s/g, '')))) {
@@ -216,6 +281,7 @@
 
   const FREQ_TABLE = {
     year: { m: 1, unit: 'year', name: 'Yearly' },
+    half: { m: 2, unit: 'half', name: 'Half-yearly' },
     quarter: { m: 4, unit: 'quarter', name: 'Quarterly' },
     month: { m: 12, unit: 'month', name: 'Monthly' },
     monthname: { m: 12, unit: 'month', name: 'Monthly' },
@@ -240,6 +306,7 @@
       const med = deltas[Math.floor(deltas.length / 2)];
       if (med > 0) {
         if (med >= 300 && med <= 400) return Object.assign({}, FREQ_TABLE.year, { medianDays: med });
+        if (med >= 165 && med < 200) return Object.assign({}, FREQ_TABLE.half, { medianDays: med });
         if (med >= 80 && med < 100) return Object.assign({}, FREQ_TABLE.quarter, { medianDays: med });
         if (med >= 26 && med < 36) return Object.assign({}, FREQ_TABLE.month, { medianDays: med });
         if (med >= 12 && med < 17) return { m: 26, unit: 'fortnight', name: 'Fortnightly', medianDays: med };
@@ -260,6 +327,7 @@
     const d = new Date(date.getTime());
     switch (unit) {
       case 'year': d.setUTCFullYear(d.getUTCFullYear() + n); break;
+      case 'half': d.setUTCMonth(d.getUTCMonth() + 6 * n); break;
       case 'quarter': d.setUTCMonth(d.getUTCMonth() + 3 * n); break;
       case 'month': d.setUTCMonth(d.getUTCMonth() + n); break;
       case 'fortnight': d.setUTCDate(d.getUTCDate() + 14 * n); break;
@@ -279,6 +347,7 @@
     const y = date.getUTCFullYear(), mo = date.getUTCMonth(), da = date.getUTCDate();
     switch (unit) {
       case 'year': return String(y);
+      case 'half': return 'H' + (mo < 6 ? 1 : 2) + ' ' + y;
       case 'quarter': return 'Q' + (Math.floor(mo / 3) + 1) + ' ' + y;
       case 'month': return MON_ABBR[mo] + ' ' + y;
       case 'week': case 'fortnight': return y + '-' + String(mo + 1).padStart(2, '0') + '-' + String(da).padStart(2, '0');
@@ -365,9 +434,16 @@
     }
 
     /* --- 2. label columns: leading columns that hold text, not values --- */
+    // Decide "." vs "," once for the whole table, from the cells that are
+    // unambiguous, so a lone "1.200" is read the same way as its neighbours.
+    const sampleCells = [];
+    for (let r = headerRow + 1; r < nRows; r++) for (let c = 0; c < nCols; c++) sampleCells.push(grid[r][c]);
+    const decimalMark = DATA.detectDecimalMark(sampleCells);
+    const isNum = (v) => DATA.toNumber(v, decimalMark) !== null;
+
     const dataRowCandidates = [];
     for (let r = headerRow + 1; r < nRows; r++) {
-      const numericCount = grid[r].filter(DATA.isNumericCell).length;
+      const numericCount = grid[r].filter(isNum).length;
       if (numericCount >= 2) dataRowCandidates.push(r);
     }
     if (!dataRowCandidates.length) throw new Error('No rows with numeric values were found beneath the header row.');
@@ -380,7 +456,7 @@
         dataRowCandidates.forEach(function (r) {
           if (DATA.isBlank(grid[r][c])) return;
           filled++;
-          if (DATA.isNumericCell(grid[r][c])) numeric++;
+          if (isNum(grid[r][c])) numeric++;
         });
         const textish = filled === 0 || numeric / filled < 0.4;
         if (textish) labelCols = c + 1; else break;
@@ -448,7 +524,7 @@
       const nameParts = [];
       for (let c = 0; c < labelCols; c++) if (!DATA.isBlank(grid[r][c])) nameParts.push(String(grid[r][c]).trim());
       const name = nameParts.join(' · ') || 'Series ' + (series.length + 1);
-      const values = valueCols.map((c) => DATA.toNumber(grid[r][c]));
+      const values = valueCols.map((c) => DATA.toNumber(grid[r][c], decimalMark));
       const present = values.filter((v) => v !== null).length;
       if (present < 3) return;
       series.push({
@@ -472,7 +548,10 @@
       periods: finalPeriods,
       freq: freq,
       warnings: warnings,
-      detection: { headerRow: headerRow, labelCols: labelCols, nRows: nRows, nCols: nCols, reversed: reversed },
+      detection: {
+        headerRow: headerRow, labelCols: labelCols, nRows: nRows, nCols: nCols,
+        reversed: reversed, decimalMark: decimalMark
+      },
       grid: grid
     };
   };

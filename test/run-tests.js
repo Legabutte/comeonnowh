@@ -490,6 +490,71 @@ section('Calibration (Monte Carlo)');
   ok(share(wnGen, 120) < 0.05, 'white noise is never differenced', (100 * share(wnGen, 120)).toFixed(0) + '%');
 }
 
+/* ------------------------------------------- label vs number disambiguation */
+section('Labels must never be read as numbers');
+{
+  // Every one of these used to coerce to a number, which let a header row pass
+  // as data and broke table detection outright.
+  [['FY15 Q1'], ['Q3 2021'], ['Jan 2020'], ['H1 2020'], ['Mar-24'], ['W05 2020'],
+    ['2019-01'], ['Period 3'], ['Total'], ['n/a']].forEach(function (c) {
+    ok(DATA.toNumber(c[0]) === null, 'label "' + c[0] + '" is not a number', String(DATA.toNumber(c[0])));
+  });
+  // ...while real numbers still parse
+  [['1,234.56', 1234.56], ['1.234,56', 1234.56], ['1 234,56', 1234.56], ['(1,200)', -1200],
+    ['$1,000', 1000], ['12%', 0.12], ['1.234.567', 1234567], ['-3.5', -3.5], ['.5', 0.5],
+    ['1.2e3', 1200], ['2020', 2020]].forEach(function (c) {
+    ok(DATA.toNumber(c[0]) === c[1], 'number "' + c[0] + '" parses', String(DATA.toNumber(c[0])));
+  });
+
+  // Table-wide decimal convention
+  ok(DATA.detectDecimalMark(['1.200', '2.450', '1.234,56', '980']) === ',', 'European convention detected');
+  ok(DATA.detectDecimalMark(['1,200', '2,450', '1,234.56', '980']) === '.', 'US convention detected');
+  ok(DATA.toNumber('1.200', ',') === 1200, 'ambiguous value follows the table convention');
+  ok(DATA.toNumber('1.200', '.') === 1.2, 'ambiguous value follows the other convention');
+
+  // Fiscal-year and half-year headers
+  ok(DATA.parsePeriod('FY15 Q1').kind === 'quarter', 'FY-quarter header');
+  ok(DATA.parsePeriod('Q1 FY18').kind === 'quarter', 'quarter-FY header');
+  ok(DATA.parsePeriod('H1 2020').kind === 'half', 'half-year header');
+  ok(DATA.parsePeriod('1H20').kind === 'half', 'compact half-year header');
+
+  const fy = DATA.interpret(DATA.parseDelimited(
+    'Segment,' + N.range(0, 12).map((i) => 'FY' + (18 + Math.floor(i / 4)) + ' Q' + (i % 4 + 1)).join(',') + '\n' +
+    'Construction,' + N.range(0, 12).map((i) => 3000 + i * 40 + (i % 4 === 3 ? 900 : 0)).join(',')));
+  ok(fy.freq.m === 4 && fy.freq.unit === 'quarter', 'a table of FY quarters reads as quarterly', fy.freq.name);
+  ok(fy.series.length === 1 && fy.periods.length === 12, 'FY table shape recovered');
+}
+
+/* --------------------------------------------- seasonal period from data */
+section('Seasonal period recovered from the values');
+{
+  function stream(seed) {
+    const r = N.rng(seed);
+    return () => { let u = 0, v = 0; while (u === 0) u = r(); while (v === 0) v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+  }
+  const Q = [0.86, 0.94, 0.96, 1.24];
+  const MO = [0.93, 0.88, 1.02, 0.99, 1.05, 1.08, 0.82, 0.74, 1.06, 1.10, 1.12, 1.21];
+  const build = {
+    quarterly: (g, n) => { const y = []; for (let i = 0; i < n; i++) y.push(3200 * Math.pow(1.012, i) * Q[i % 4] * (1 + 0.035 * g())); return y; },
+    monthly: (g, n) => { const y = []; for (let i = 0; i < n; i++) y.push(880 * MO[i % 12] * (1 + 0.04 * g())); return y; },
+    weekly: (g, n) => { const s = [1.1, 1.05, 1.0, 1.02, 1.15, 0.7, 0.6]; const y = []; for (let i = 0; i < n; i++) y.push(500 + 2 * i + 500 * (s[i % 7] - 1) + 15 * g()); return y; },
+    none: (g, n) => { const y = []; for (let i = 0; i < n; i++) y.push(100 + 0.5 * i + 8 * g()); return y; }
+  };
+  function rate(kind, n, want) {
+    let hit = 0; const T = 40;
+    for (let t = 0; t < T; t++) {
+      const d = ST.detectPeriod(build[kind](stream(6000 + t * 11), n));
+      if (want === null ? !d : (d && d.m === want)) hit++;
+    }
+    return hit / T;
+  }
+  ok(rate('quarterly', 48, 4) >= 0.95, 'quarterly period found in unlabelled values', (100 * rate('quarterly', 48, 4)) + '%');
+  ok(rate('monthly', 72, 12) >= 0.95, 'monthly period found in unlabelled values', (100 * rate('monthly', 72, 12)) + '%');
+  ok(rate('weekly', 70, 7) >= 0.95, 'weekly period found in unlabelled values', (100 * rate('weekly', 70, 7)) + '%');
+  ok(rate('none', 60, null) >= 0.80, 'no period invented for a trend with noise', (100 * rate('none', 60, null)) + '%');
+  ok(ST.detectPeriod([1, 2, 3, 4, 5]) === null, 'too-short series returns nothing');
+}
+
 /* --------------------------------------------------------------- metrics */
 section('Accuracy metrics and cross-validation');
 {
@@ -591,6 +656,45 @@ section('End-to-end pipeline');
       'in-sample RMSE is on the original scale, not the log scale', w.inSample ? String(w.inSample.rmse) : 'none');
     ok(!w.cv || (w.cv.mape == null || w.cv.mape > 0.5),
       'cross-validated MAPE is on the original scale', w.cv ? String(w.cv.mape) : 'none');
+  }
+
+  // 7b. Unlabelled seasonal data must still forecast seasonally.
+  //     This is the regression guard for the flat-line failure: with no calendar
+  //     in the headers the period used to fall back to 1, which disqualified
+  //     every seasonal method and produced a straight line for any dataset.
+  {
+    const Q = [0.86, 0.94, 0.96, 1.24];
+    const y = [];
+    for (let i = 0; i < 48; i++) y.push(3200 * Math.pow(1.012, i) * Q[i % 4] * (1 + 0.035 * gauss()));
+    const run = await SEL.run(y, 1, { horizon: 8, transform: 'auto' });   // m = 1 on purpose
+    ok(run.periodFromData && run.periodFromData.m === 4,
+      'the engine recovers the period when the caller passes m = 1',
+      run.periodFromData ? String(run.periodFromData.m) : 'none');
+    const f = run.forecast.mean;
+    const spread = (Math.max.apply(null, f) - Math.min.apply(null, f)) / N.mean(f);
+    ok(spread > 0.15, 'the forecast repeats the seasonal shape rather than running flat',
+      'spread ' + (100 * spread).toFixed(1) + '%');
+    // and it should track the truth
+    const truth = [];
+    for (let i = 48; i < 56; i++) truth.push(3200 * Math.pow(1.012, i) * Q[i % 4]);
+    const mape = 100 * N.mean(f.map((v, i) => Math.abs(v - truth[i]) / truth[i]));
+    ok(mape < 12, 'unlabelled seasonal forecast is within 12% of the truth', 'MAPE=' + mape.toFixed(1) + '%');
+  }
+
+  // 7c. Interval calibration widens rather than narrows, and reports itself
+  {
+    const m = 12;
+    const y = mkSeasonal(84, m, 400, 1.5, 45, 12);
+    const run = await SEL.run(y, m, { horizon: 12, transform: 'none', levels: [80, 95] });
+    ok(run.calibration && run.calibration.n > 0, 'intervals are calibrated against out-of-sample errors',
+      run.calibration ? 'n=' + run.calibration.n : 'none');
+    ok(run.calibration.levels[80] >= 1 && run.calibration.levels[95] >= 1,
+      'calibration only ever widens',
+      JSON.stringify(run.calibration.levels));
+    ok(run.calibration.levels[95] <= 4, 'calibration is bounded');
+    const w80 = run.forecast.levels[80].upper[0] - run.forecast.levels[80].lower[0];
+    const w95 = run.forecast.levels[95].upper[0] - run.forecast.levels[95].lower[0];
+    ok(w95 > w80, 'the 95% band stays wider than the 80% band after calibration');
   }
 
   // 8. A combination, when one is formed, must be fully specified

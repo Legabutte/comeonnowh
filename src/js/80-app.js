@@ -124,6 +124,7 @@
     state.analysis = null;
     state.activeModelId = 'auto';
     state.autoFlipped = false;
+    state.periodCache = null;
     if (!state.rawGrid) return;
     const opts = {
       headerRow: state.headerRow == null ? undefined : state.headerRow,
@@ -171,19 +172,56 @@
     return state.dataset.series.find((s) => s.id === state.seriesId) || state.dataset.series[0];
   }
 
+  /**
+   * Recover the seasonal period from the numbers when the column headers carry
+   * no calendar at all. Headers reading 1, 2, 3 … used to leave the period at 1,
+   * which silently disqualified every seasonal method and produced a flat line
+   * no matter which model was chosen.
+   *
+   * Only for genuinely unlabelled columns: headers that say "2019, 2020, 2021"
+   * mean annual data, and m = 1 is the right answer there.
+   */
+  function detectedPeriod() {
+    if (!state.dataset || state.dataset.freq.unit !== 'index') return null;
+    const s = activeSeries();
+    if (!s) return null;
+    if (state.periodCache && state.periodCache.id === s.id) return state.periodCache.value;
+    const prep = DATA.prepareSeries(s.values);
+    let value = null;
+    if (prep.values.length >= 12) {
+      try { value = ST.detectPeriod(prep.values); } catch (e) { value = null; }
+    }
+    state.periodCache = { id: s.id, value: value };
+    return value;
+  }
+
   function seasonalPeriod() {
     const f = state.settings.frequency;
-    if (f === 'auto') return state.dataset ? state.dataset.freq.m : 1;
     if (f === 'custom') return Math.max(1, Math.round(state.settings.customM));
-    return parseInt(f, 10) || 1;
+    if (f !== 'auto') return parseInt(f, 10) || 1;
+    const labelM = state.dataset ? state.dataset.freq.m : 1;
+    if (labelM >= 2) return labelM;
+    const det = detectedPeriod();
+    return det ? det.m : 1;
+  }
+
+  /** Where the seasonal period came from: 'labels', 'data' or 'manual'. */
+  function periodSource() {
+    if (state.settings.frequency !== 'auto') return 'manual';
+    const labelM = state.dataset ? state.dataset.freq.m : 1;
+    if (labelM >= 2) return 'labels';
+    return detectedPeriod() ? 'data' : 'labels';
   }
 
   function frequencyMeta() {
     const base = state.dataset ? state.dataset.freq : { m: 1, unit: 'index', name: 'Unlabelled periods' };
     const m = seasonalPeriod();
     if (m === base.m) return base;
-    const named = { 1: 'Yearly', 4: 'Quarterly', 7: 'Daily', 12: 'Monthly', 24: 'Hourly', 52: 'Weekly' };
-    return Object.assign({}, base, { m: m, name: named[m] || ('Cycle of ' + m) });
+    const named = { 2: 'Half-yearly', 4: 'Quarterly', 7: 'Daily', 12: 'Monthly', 24: 'Hourly', 52: 'Weekly' };
+    const name = periodSource() === 'data'
+      ? 'Repeating cycle of ' + m
+      : (named[m] || ('Cycle of ' + m));
+    return Object.assign({}, base, { m: m, name: name });
   }
 
   /** The cleaned series plus its aligned period labels. */
@@ -220,7 +258,8 @@
     if (!p) { state.analysis = null; return; }
     state.analysis = INS.analyse(p.values, p.m, {
       periods: p.periods, freq: p.freq, name: p.name,
-      imputed: p.imputed, trimmed: p.trimmed
+      imputed: p.imputed, trimmed: p.trimmed,
+      periodSource: periodSource(), periodDetection: detectedPeriod()
     });
   }
 
@@ -272,12 +311,15 @@
     if (r === state.run.winner) {
       return {
         forecast: state.run.forecast, fitted: state.run.fitted, resid: state.run.resid,
-        residModel: r.model.resid, result: r
+        residModel: r.model.resid, result: r, calibration: state.run.calibration
       };
     }
     const levels = state.settings.levels.split(',').map(Number);
     const alt = SELECT.forecastWith(state.run, r, state.settings.horizon, levels);
-    return { forecast: alt.forecast, fitted: alt.fitted, resid: alt.resid, residModel: r.model.resid, result: r };
+    return {
+      forecast: alt.forecast, fitted: alt.fitted, resid: alt.resid,
+      residModel: r.model.resid, result: r, calibration: alt.calibration
+    };
   }
 
   /* ============================================================ RENDER */
@@ -352,10 +394,12 @@
       h += '<div class="field">' +
         '<div class="field-label"><span>Seasonal period</span><span class="muted">m = ' + m + '</span></div>' +
         '<select class="select" id="freq-select">' +
-        ['auto', '1', '4', '12', '7', '52', '24', 'custom'].map(function (v) {
+        ['auto', '1', '2', '4', '12', '7', '52', '24', 'custom'].map(function (v) {
           const labels = {
-            auto: 'Automatic (' + (ds.freq.name) + ', m = ' + ds.freq.m + ')',
-            1: 'None / yearly (m = 1)', 4: 'Quarterly (m = 4)', 12: 'Monthly (m = 12)',
+            auto: 'Automatic (' + (periodSource() === 'data'
+              ? 'detected from the data, m = ' + m
+              : ds.freq.name + ', m = ' + ds.freq.m) + ')',
+            1: 'None / yearly (m = 1)', 2: 'Half-yearly (m = 2)', 4: 'Quarterly (m = 4)', 12: 'Monthly (m = 12)',
             7: 'Daily, weekly cycle (m = 7)', 52: 'Weekly (m = 52)', 24: 'Hourly (m = 24)',
             custom: 'Custom…'
           };
@@ -368,7 +412,13 @@
         (p && m >= 2 && p.values.length < 2 * m
           ? '<div class="field-hint" style="color:var(--warning)">Only ' + p.values.length + ' points for a cycle of ' + m +
             ' — seasonal models need at least ' + (2 * m) + '. They will be skipped.</div>'
-          : '') +
+          : periodSource() === 'data'
+            ? '<div class="field-hint">The column headers carry no calendar, so the repeating cycle of <b>' + m +
+              '</b> was found in the values themselves. Override it here if you know the real period.</div>'
+            : (state.settings.frequency === 'auto' && m === 1 && ds.freq.unit === 'index'
+              ? '<div class="field-hint" style="color:var(--warning)">No repeating cycle was found in the data and the headers ' +
+                'carry no calendar, so forecasts will be non-seasonal. If you know the period, set it here.</div>'
+              : '')) +
         '</div>';
 
       h += '<div class="field">' +
@@ -935,6 +985,9 @@
       bits.push('The history is too short for rolling-origin validation, so methods were ranked by corrected Akaike information criterion (AICc) on the full sample instead. Treat the comparison as indicative.');
     }
     if (isFinite(r.aicc)) bits.push('AICc is ' + r.aicc.toFixed(1) + ' with ' + Math.round(r.k) + ' estimated parameters.');
+    if (run.periodFromData || periodSource() === 'data') {
+      bits.push('The seasonal period of ' + run.m + ' was recovered from the values themselves, because the column headers carry no calendar.');
+    }
     if (run.lambda !== null) {
       bits.push('The series was fitted on a Box–Cox transformed scale (λ = ' + run.lambda.toFixed(2) +
         ') to stabilise the variance, and the forecast has been mapped back with a bias correction.');
@@ -951,6 +1004,18 @@
     const bits = [];
     bits.push('The line is the expected value; the shaded bands are where the actual outcome should fall ' +
       levels.join('% and ') + '% of the time if the model is right about the pattern <em>and</em> nothing changes structurally.');
+    const cal = af.calibration;
+    if (cal && cal.n >= 10) {
+      const widened = levels.filter((lv) => cal.levels[lv] > 1.005);
+      bits.push(widened.length
+        ? 'The bands are not the textbook formula: they were calibrated against the <strong>' + cal.n + '</strong> errors this ' +
+          'method actually made on held-out windows, which widened the ' + widened.join('% and ') + '% band' +
+          (widened.length > 1 ? 's' : '') + ' by ' +
+          widened.map((lv) => Math.round((cal.levels[lv] - 1) * 100) + '%').join(' and ') +
+          '. Textbook intervals assume the fitted parameters are the truth, ignore that this model was chosen from twenty ' +
+          'candidates on the same data, and assume Gaussian tails — all of which make them too narrow.'
+        : 'The bands were checked against the ' + cal.n + ' errors this method made on held-out windows and needed no widening.');
+    }
     bits.push('At one period ahead the ' + wide + '% band spans <strong>' + CH.fullFormat(w1) + '</strong>; by period ' +
       af.forecast.mean.length + ' it spans <strong>' + CH.fullFormat(wN) + '</strong>' +
       (wN > w1 * 1.2 ? ' — uncertainty compounds the further out you look, which is why long horizons carry wide bands.' : '.'));

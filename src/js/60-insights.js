@@ -273,6 +273,14 @@
         'series as non-seasonal. If you know the data has a cycle, set the seasonal period manually.', 'seasonality');
     }
 
+    if (meta.periodSource === 'data' && meta.periodDetection) {
+      addFinding('key', 'Repeating cycle of ' + m + ' periods found in the data',
+        'The column headers carry no calendar, so the period was recovered from the values themselves: a cycle of ' + m +
+        ' explains ' + Math.round(meta.periodDetection.score * 100) + '% of the variation left after the trend is removed, ' +
+        'and the autocorrelation at lag ' + m + ' is ' + meta.periodDetection.acf.toFixed(2) + '. Seasonal methods are ' +
+        'therefore in the comparison. If you know the real period, set it in the sidebar rather than relying on this.', 'seasonality');
+    }
+
     // --- persistence / stationarity
     if (acf[1] != null) {
       const a1 = acf[1];
