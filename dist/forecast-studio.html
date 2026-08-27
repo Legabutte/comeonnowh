@@ -2905,6 +2905,455 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
   global.STATS = ST;
 })(typeof window !== 'undefined' ? window : globalThis);
 
+/* ===== 35-gbm.js ===== */
+/* ============================================================================
+ * Forecast Studio — Gradient-boosted regression trees
+ *
+ * A histogram-based gradient boosting implementation, in the shape LightGBM
+ * popularised and the M5 competition was won with: features are bucketed once
+ * into bins, and every split is then found by scanning bin histograms rather
+ * than re-sorting the rows. That is what makes boosting affordable here.
+ *
+ * Squared-error loss only, which is all the forecasting use needs: the gradient
+ * is the residual and the hessian is one, so the leaf value is a regularised
+ * mean of the residuals in that leaf.
+ *
+ * No external dependencies.
+ * ==========================================================================*/
+(function (global) {
+  'use strict';
+
+  const N = global.NUM;
+  const GBM = {};
+
+  /* ------------------------------------------------------------- binning */
+
+  /**
+   * Bin edges per feature, taken at quantiles so that bins carry roughly equal
+   * numbers of rows rather than equal widths — skewed features would otherwise
+   * put almost every row in one bucket.
+   */
+  function buildBins(X, nBins) {
+    const nRows = X.length, nFeat = X[0].length;
+    const edges = [];
+    for (let f = 0; f < nFeat; f++) {
+      const col = [];
+      for (let i = 0; i < nRows; i++) {
+        const v = X[i][f];
+        if (isFinite(v)) col.push(v);
+      }
+      if (!col.length) { edges.push([0]); continue; }
+      col.sort((a, b) => a - b);
+      const cuts = [];
+      for (let b = 1; b < nBins; b++) {
+        const q = col[Math.min(col.length - 1, Math.floor((b / nBins) * col.length))];
+        if (!cuts.length || q > cuts[cuts.length - 1]) cuts.push(q);
+      }
+      edges.push(cuts.length ? cuts : [col[0]]);
+    }
+    return edges;
+  }
+
+  function binValue(v, cuts) {
+    if (!isFinite(v)) return 0;                 // missing values share the lowest bin
+    let lo = 0, hi = cuts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (v <= cuts[mid]) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+  }
+
+  function binMatrix(X, edges) {
+    const nRows = X.length, nFeat = edges.length;
+    const B = [];
+    for (let i = 0; i < nRows; i++) {
+      const row = new Uint8Array(nFeat);
+      for (let f = 0; f < nFeat; f++) row[f] = binValue(X[i][f], edges[f]);
+      B.push(row);
+    }
+    return B;
+  }
+
+  /* --------------------------------------------------------------- trees */
+
+  /**
+   * Fit one regression tree to the current residuals by histogram split search.
+   * Nodes are grown breadth-first to a depth limit.
+   */
+  function fitTree(B, grad, rows, opts, featSubset, nBinsPerFeat) {
+    const l2 = opts.l2;
+    const nodes = [];
+
+    function leafValue(idxs) {
+      let s = 0;
+      for (let i = 0; i < idxs.length; i++) s += grad[idxs[i]];
+      return s / (idxs.length + l2);
+    }
+
+    function build(idxs, depth) {
+      const self = nodes.length;
+      nodes.push(null);
+      if (depth >= opts.maxDepth || idxs.length < 2 * opts.minSamplesLeaf) {
+        nodes[self] = { leaf: true, value: leafValue(idxs) };
+        return self;
+      }
+      let total = 0;
+      for (let i = 0; i < idxs.length; i++) total += grad[idxs[i]];
+      const parentGain = (total * total) / (idxs.length + l2);
+
+      let best = null;
+      for (let fi = 0; fi < featSubset.length; fi++) {
+        const f = featSubset[fi];
+        const nb = nBinsPerFeat[f];
+        const hg = new Float64Array(nb + 1);
+        const hc = new Int32Array(nb + 1);
+        for (let i = 0; i < idxs.length; i++) {
+          const r = idxs[i], b = B[r][f];
+          hg[b] += grad[r]; hc[b]++;
+        }
+        let sumL = 0, cntL = 0;
+        for (let b = 0; b < nb; b++) {
+          sumL += hg[b]; cntL += hc[b];
+          if (cntL < opts.minSamplesLeaf) continue;
+          const cntR = idxs.length - cntL;
+          if (cntR < opts.minSamplesLeaf) break;
+          const sumR = total - sumL;
+          const gain = (sumL * sumL) / (cntL + l2) + (sumR * sumR) / (cntR + l2) - parentGain;
+          if (gain > opts.minGain && (!best || gain > best.gain)) {
+            best = { gain: gain, feat: f, bin: b };
+          }
+        }
+      }
+      if (!best) {
+        nodes[self] = { leaf: true, value: leafValue(idxs) };
+        return self;
+      }
+      const left = [], right = [];
+      for (let i = 0; i < idxs.length; i++) {
+        const r = idxs[i];
+        if (B[r][best.feat] <= best.bin) left.push(r); else right.push(r);
+      }
+      if (!left.length || !right.length) {
+        nodes[self] = { leaf: true, value: leafValue(idxs) };
+        return self;
+      }
+      const l = build(left, depth + 1);
+      const r2 = build(right, depth + 1);
+      nodes[self] = { leaf: false, feat: best.feat, bin: best.bin, left: l, right: r2 };
+      return self;
+    }
+
+    build(rows, 0);
+    return nodes;
+  }
+
+  function predictTree(nodes, binRow) {
+    let i = 0;
+    for (let guard = 0; guard < 64; guard++) {
+      const nd = nodes[i];
+      if (nd.leaf) return nd.value;
+      i = binRow[nd.feat] <= nd.bin ? nd.left : nd.right;
+    }
+    return 0;
+  }
+
+  /* ------------------------------------------------------------ boosting */
+
+  /**
+   * Train a boosted ensemble.
+   *
+   * @param {Array<Array<number>>} X rows of features
+   * @param {Array<number>} y targets
+   * @param {Object} opts
+   * @returns {{predict, predictRow, nTrees, featureImportance, valRmse}}
+   */
+  GBM.train = function (X, y, opts) {
+    opts = Object.assign({
+      nTrees: 200,
+      learningRate: 0.06,
+      maxDepth: 4,
+      minSamplesLeaf: 8,
+      subsample: 0.85,
+      colsample: 0.8,
+      nBins: 48,
+      l2: 1.0,
+      minGain: 1e-7,
+      valFraction: 0.15,
+      patience: 20,
+      seed: 0x51ee7
+    }, opts || {});
+
+    const nRows = X.length;
+    if (nRows < 20 || !X[0] || !X[0].length) return null;
+    const nFeat = X[0].length;
+
+    const edges = buildBins(X, opts.nBins);
+    const B = binMatrix(X, edges);
+    const nBinsPerFeat = edges.map((e) => e.length + 1);
+
+    const rand = N.rng(opts.seed);
+
+    // A tail hold-out for early stopping. The rows are ordered by time within
+    // each series, so taking the tail keeps the check honest rather than
+    // letting the model validate against its own neighbours.
+    const nVal = opts.valFraction > 0 ? Math.max(4, Math.floor(nRows * opts.valFraction)) : 0;
+    const valSet = new Uint8Array(nRows);
+    if (nVal) {
+      const order = [];
+      for (let i = 0; i < nRows; i++) order.push(i);
+      order.sort((a, b) => (opts.rowTime ? opts.rowTime[b] - opts.rowTime[a] : b - a));
+      for (let i = 0; i < nVal; i++) valSet[order[i]] = 1;
+    }
+    const trainRows = [], valRows = [];
+    for (let i = 0; i < nRows; i++) (valSet[i] ? valRows : trainRows).push(i);
+    if (trainRows.length < 15) return null;
+
+    let bias = 0;
+    for (let i = 0; i < trainRows.length; i++) bias += y[trainRows[i]];
+    bias /= trainRows.length;
+
+    const pred = new Float64Array(nRows).fill(bias);
+    const grad = new Float64Array(nRows);
+    const trees = [];
+    const importance = new Float64Array(nFeat);
+
+    let bestVal = Infinity, bestCount = 0, since = 0;
+
+    for (let t = 0; t < opts.nTrees; t++) {
+      for (let i = 0; i < nRows; i++) grad[i] = y[i] - pred[i];
+
+      // Row and column subsampling: both regularise, and both cut the work.
+      let sample = trainRows;
+      if (opts.subsample < 1) {
+        sample = [];
+        for (let i = 0; i < trainRows.length; i++) if (rand() < opts.subsample) sample.push(trainRows[i]);
+        if (sample.length < 2 * opts.minSamplesLeaf) sample = trainRows;
+      }
+      let feats = [];
+      for (let f = 0; f < nFeat; f++) if (opts.colsample >= 1 || rand() < opts.colsample) feats.push(f);
+      if (!feats.length) feats = [Math.floor(rand() * nFeat)];
+
+      const nodes = fitTree(B, grad, sample, opts, feats, nBinsPerFeat);
+      trees.push(nodes);
+      nodes.forEach(function (nd) { if (nd && !nd.leaf) importance[nd.feat]++; });
+
+      for (let i = 0; i < nRows; i++) pred[i] += opts.learningRate * predictTree(nodes, B[i]);
+
+      if (valRows.length) {
+        let se = 0;
+        for (let i = 0; i < valRows.length; i++) {
+          const d = y[valRows[i]] - pred[valRows[i]];
+          se += d * d;
+        }
+        const rmse = Math.sqrt(se / valRows.length);
+        if (rmse < bestVal - 1e-12) { bestVal = rmse; bestCount = trees.length; since = 0; }
+        else if (++since >= opts.patience) break;
+      }
+    }
+
+    const useTrees = bestCount > 0 ? bestCount : trees.length;
+    const lr = opts.learningRate;
+
+    function predictRow(row) {
+      const b = new Uint8Array(nFeat);
+      for (let f = 0; f < nFeat; f++) b[f] = binValue(row[f], edges[f]);
+      let v = bias;
+      for (let t = 0; t < useTrees; t++) v += lr * predictTree(trees[t], b);
+      return v;
+    }
+
+    return {
+      predictRow: predictRow,
+      predict: function (rows) { return rows.map(predictRow); },
+      nTrees: useTrees,
+      valRmse: isFinite(bestVal) ? bestVal : null,
+      featureImportance: Array.from(importance)
+    };
+  };
+
+  global.GBM = GBM;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+/* ============================================================================
+ * Forecast Studio — Small neural regressor
+ *
+ * A compact multilayer perceptron trained by Adam, offered on exactly the same
+ * feature rows the booster uses so the two can be compared like for like.
+ *
+ * The M4 competition was won by a neural method, but by one trained across a
+ * hundred thousand series. On the panel sizes a spreadsheet actually holds, a
+ * network has far less to work with than a booster does, so this exists to be
+ * measured rather than assumed — it competes in the same ranking and only
+ * survives if it earns its place.
+ * ==========================================================================*/
+(function (global) {
+  'use strict';
+
+  const N = global.NUM;
+  const MLP = {};
+
+  function standardise(X) {
+    const nFeat = X[0].length, mu = new Float64Array(nFeat), sd = new Float64Array(nFeat);
+    for (let f = 0; f < nFeat; f++) {
+      let s = 0, c = 0;
+      for (let i = 0; i < X.length; i++) if (isFinite(X[i][f])) { s += X[i][f]; c++; }
+      mu[f] = c ? s / c : 0;
+      let v = 0;
+      for (let i = 0; i < X.length; i++) if (isFinite(X[i][f])) v += Math.pow(X[i][f] - mu[f], 2);
+      sd[f] = c > 1 ? Math.sqrt(v / (c - 1)) : 1;
+      if (!(sd[f] > 1e-9)) sd[f] = 1;
+    }
+    return { mu: mu, sd: sd };
+  }
+  function encode(row, norm) {
+    const out = new Float64Array(row.length);
+    for (let f = 0; f < row.length; f++) {
+      const v = isFinite(row[f]) ? (row[f] - norm.mu[f]) / norm.sd[f] : 0;
+      out[f] = N.clamp(v, -6, 6);      // missing values sit at the mean; tails are capped
+    }
+    return out;
+  }
+
+  /**
+   * Train a two-hidden-layer network with ReLU activations.
+   * @returns {{predictRow, epochs, valRmse}|null}
+   */
+  MLP.train = function (X, y, opts) {
+    opts = Object.assign({
+      hidden: 24, epochs: 220, batch: 64, lr: 0.006,
+      l2: 1e-5, valFraction: 0.15, patience: 25, seed: 0xa11ce
+    }, opts || {});
+    const nRows = X.length;
+    if (nRows < 40 || !X[0] || !X[0].length) return null;
+    const nFeat = X[0].length, H = opts.hidden;
+
+    const norm = standardise(X);
+    const Z = X.map((r) => encode(r, norm));
+    const yMu = N.mean(y), ySd = N.sd(y) || 1;
+    const t = y.map((v) => (v - yMu) / ySd);
+
+    const rand = N.rng(opts.seed);
+    const gauss = function () {
+      let u = 0, v = 0;
+      while (u === 0) u = rand();
+      while (v === 0) v = rand();
+      return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+    };
+    // He initialisation, which is what ReLU layers need to keep signal alive.
+    const mk = (n, fanIn) => { const a = new Float64Array(n); for (let i = 0; i < n; i++) a[i] = gauss() * Math.sqrt(2 / fanIn); return a; };
+    const W1 = mk(nFeat * H, nFeat), b1 = new Float64Array(H);
+    const W2 = mk(H * H, H), b2 = new Float64Array(H);
+    const W3 = mk(H, H), b3 = new Float64Array(1);
+
+    const params = [W1, b1, W2, b2, W3, b3];
+    const mAdam = params.map((p) => new Float64Array(p.length));
+    const vAdam = params.map((p) => new Float64Array(p.length));
+    const beta1 = 0.9, beta2 = 0.999, eps = 1e-8;
+    let step = 0;
+
+    const nVal = Math.max(4, Math.floor(nRows * opts.valFraction));
+    const idx = [];
+    for (let i = 0; i < nRows; i++) idx.push(i);
+    const valIdx = idx.slice(nRows - nVal), trainIdx = idx.slice(0, nRows - nVal);
+    if (trainIdx.length < 30) return null;
+
+    const h1 = new Float64Array(H), h2 = new Float64Array(H);
+    const d1 = new Float64Array(H), d2 = new Float64Array(H);
+
+    function forward(z) {
+      for (let j = 0; j < H; j++) {
+        let s = b1[j];
+        for (let f = 0; f < nFeat; f++) s += z[f] * W1[f * H + j];
+        h1[j] = s > 0 ? s : 0;
+      }
+      for (let j = 0; j < H; j++) {
+        let s = b2[j];
+        for (let k = 0; k < H; k++) s += h1[k] * W2[k * H + j];
+        h2[j] = s > 0 ? s : 0;
+      }
+      let out = b3[0];
+      for (let j = 0; j < H; j++) out += h2[j] * W3[j];
+      return out;
+    }
+
+    function adam(pi, grads) {
+      step++;
+      const p = params[pi], m = mAdam[pi], v = vAdam[pi];
+      const bc1 = 1 - Math.pow(beta1, step), bc2 = 1 - Math.pow(beta2, step);
+      for (let i = 0; i < p.length; i++) {
+        const g = grads[i] + opts.l2 * p[i];
+        m[i] = beta1 * m[i] + (1 - beta1) * g;
+        v[i] = beta2 * v[i] + (1 - beta2) * g * g;
+        p[i] -= opts.lr * (m[i] / bc1) / (Math.sqrt(v[i] / bc2) + eps);
+      }
+    }
+
+    const gW1 = new Float64Array(W1.length), gb1 = new Float64Array(H);
+    const gW2 = new Float64Array(W2.length), gb2 = new Float64Array(H);
+    const gW3 = new Float64Array(H), gb3 = new Float64Array(1);
+
+    let best = Infinity, sinceBest = 0;
+    const snapshot = () => params.map((p) => Float64Array.from(p));
+    let bestParams = snapshot();
+
+    for (let epoch = 0; epoch < opts.epochs; epoch++) {
+      // shuffle
+      for (let i = trainIdx.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        const tmp = trainIdx[i]; trainIdx[i] = trainIdx[j]; trainIdx[j] = tmp;
+      }
+      for (let start = 0; start < trainIdx.length; start += opts.batch) {
+        const end = Math.min(start + opts.batch, trainIdx.length);
+        gW1.fill(0); gb1.fill(0); gW2.fill(0); gb2.fill(0); gW3.fill(0); gb3[0] = 0;
+        const nb = end - start;
+        for (let s = start; s < end; s++) {
+          const r = trainIdx[s], z = Z[r];
+          const out = forward(z);
+          const err = (out - t[r]) * 2 / nb;
+          gb3[0] += err;
+          for (let j = 0; j < H; j++) {
+            gW3[j] += err * h2[j];
+            d2[j] = h2[j] > 0 ? err * W3[j] : 0;
+          }
+          for (let j = 0; j < H; j++) {
+            gb2[j] += d2[j];
+            for (let k = 0; k < H; k++) gW2[k * H + j] += d2[j] * h1[k];
+          }
+          for (let k = 0; k < H; k++) {
+            let s2 = 0;
+            for (let j = 0; j < H; j++) s2 += d2[j] * W2[k * H + j];
+            d1[k] = h1[k] > 0 ? s2 : 0;
+          }
+          for (let j = 0; j < H; j++) {
+            gb1[j] += d1[j];
+            for (let f = 0; f < nFeat; f++) gW1[f * H + j] += d1[j] * z[f];
+          }
+        }
+        adam(0, gW1); adam(1, gb1); adam(2, gW2); adam(3, gb2); adam(4, gW3); adam(5, gb3);
+      }
+      let se = 0;
+      for (let i = 0; i < valIdx.length; i++) {
+        const r = valIdx[i];
+        const d = forward(Z[r]) - t[r];
+        se += d * d;
+      }
+      const rmse = Math.sqrt(se / valIdx.length);
+      if (rmse < best - 1e-9) { best = rmse; sinceBest = 0; bestParams = snapshot(); }
+      else if (++sinceBest >= opts.patience) break;
+    }
+    bestParams.forEach((p, i) => params[i].set(p));
+
+    return {
+      predictRow: function (row) { return forward(encode(row, norm)) * ySd + yMu; },
+      valRmse: isFinite(best) ? best : null,
+      hidden: H
+    };
+  };
+
+  global.MLP = MLP;
+})(typeof window !== 'undefined' ? window : globalThis);
+
 /* ===== 40-models.js ===== */
 /* ============================================================================
  * Forecast Studio — Forecasting engine
@@ -4103,6 +4552,243 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
   };
 
   /* =====================================================================
+   * Global (cross-series) learning
+   * ===================================================================*/
+
+  /**
+   * Feature row for one (series, time) pair, expressed RELATIVE to a recent
+   * level.
+   *
+   * This relative framing is the whole trick. A regression tree predicts a
+   * constant within each leaf, so it can never extrapolate beyond the target
+   * values it was trained on — handed raw levels it would saturate the moment a
+   * trending series left its training range, and it could not transfer anything
+   * between a series measured in millions and one measured in dozens. Dividing
+   * by a trailing level makes the target scale-free and roughly stationary, so
+   * one model can learn the *shape* of behaviour shared across every series in
+   * the panel and apply it at any magnitude.
+   */
+  function globalFeatures(y, t, m, statics, lags) {
+    const L = Math.max(1, Math.min(m >= 2 ? m : 4, 12));
+    let level = 0, ln = 0;
+    for (let k = 1; k <= L && t - k >= 0; k++) { level += y[t - k]; ln++; }
+    level = ln ? level / ln : 0;
+    const positive = level > 1e-9;
+    const rel = (v) => (positive ? v / level : v - level);
+
+    const row = [];
+    for (let i = 0; i < lags.length; i++) {
+      const idx = t - lags[i];
+      row.push(idx >= 0 ? rel(y[idx]) : NaN);
+    }
+    // rolling summaries over a few windows
+    [3, m >= 2 ? m : 6, m >= 2 ? 2 * m : 12].forEach(function (w) {
+      let sum = 0, cnt = 0, sq = 0;
+      for (let k = 1; k <= w && t - k >= 0; k++) { const v = y[t - k]; sum += v; sq += v * v; cnt++; }
+      if (!cnt) { row.push(NaN, NaN); return; }
+      const mu = sum / cnt;
+      row.push(rel(mu));
+      const varr = Math.max(0, sq / cnt - mu * mu);
+      row.push(positive ? Math.sqrt(varr) / level : Math.sqrt(varr));
+    });
+    // momentum: last step, and the same step a cycle ago
+    row.push(t - 2 >= 0 ? rel(y[t - 1]) - rel(y[t - 2]) : NaN);
+    if (m >= 2 && t - m - 1 >= 0) row.push(rel(y[t - 1]) - rel(y[t - 1 - m]));
+    else row.push(NaN);
+    // seasonal position, encoded cyclically so the model sees adjacency
+    if (m >= 2) {
+      const ph = 2 * Math.PI * (t % m) / m;
+      row.push(Math.sin(ph), Math.cos(ph), t % m);
+    } else row.push(0, 0, 0);
+    // where we are in the history, and who this series is
+    row.push(t / Math.max(1, y.length));
+    row.push(statics.cv, statics.seasonalStrength, statics.logScale, statics.zeroShare);
+    return row;
+  }
+
+  /**
+   * A single model trained across every series in the panel at once.
+   *
+   * Per-series models see only their own history. A global model sees the whole
+   * file, so a seasonal shape or a response to a level shift that appears in
+   * twenty segments is learned twenty times over and applied to the one segment
+   * where the evidence was thin. This is the approach that won M5, and it is
+   * why the panel matters: with three series there is nothing to pool, and with
+   * two hundred there is a great deal.
+   *
+   * @param {Array<Array<number>>} panel every series, aligned on the same periods
+   * @param {number} targetIndex which series to forecast
+   */
+  M.fitGlobalGBM = function (panel, targetIndex, m, opts) {
+    opts = opts || {};
+    const learner = opts.learner || 'gbm';
+    if (learner === 'gbm' && !global.GBM) return null;
+    if (learner === 'mlp' && !global.MLP) return null;
+    const series = panel.filter((sr) => sr && sr.length >= 12);
+    if (series.length < (opts.minSeries || 4)) return null;
+    const target = panel[targetIndex];
+    if (!target || target.length < 12) return null;
+
+    // The lag set has to fit the history. Demanding a two-cycle lag on three
+    // years of monthly data leaves almost no usable rows, and the model then
+    // learns from a handful of feature-poor examples — which measured markedly
+    // WORSE than per-series models rather than merely unhelpful.
+    const nShortest = Math.min.apply(null, series.map((sr) => sr.length));
+    const lags = [];
+    for (let i = 1; i <= Math.min(m >= 2 ? m : 6, 12); i++) lags.push(i);
+    if (m >= 2 && nShortest >= 2 * m + 10) lags.push(m + 1);
+    if (m >= 2 && nShortest >= 3 * m + 10) lags.push(2 * m);
+    const maxLag = Math.max.apply(null, lags) + 2;
+    // Each series must contribute a meaningful number of training rows.
+    const rowsPerSeries = nShortest - maxLag;
+    if (rowsPerSeries < (opts.minRowsPerSeries || 12)) return null;
+
+    // Static descriptors let one model condition on what kind of series it is.
+    const staticsOf = function (y) {
+      const mu = N.mean(y), sd = N.sd(y);
+      let seasonalStrength = 0;
+      if (m >= 2 && y.length >= 2 * m + 4) {
+        const dec = ST.stl(y, m);
+        if (dec) seasonalStrength = dec.seasonalStrength;
+      }
+      return {
+        cv: mu !== 0 ? Math.abs(sd / mu) : 0,
+        seasonalStrength: seasonalStrength,
+        logScale: Math.log(Math.max(1e-9, Math.abs(mu) + 1)),
+        zeroShare: y.filter((v) => v === 0).length / y.length
+      };
+    };
+
+    // Direct multi-horizon: a row is (series, origin, horizon) and the horizon is
+    // itself a feature. Recursive prediction feeds each forecast back in as if it
+    // were an observation, so its own error compounds over the horizon; training
+    // directly on the h-step target avoids that entirely and lets the model learn
+    // that a one-step and a twelve-step forecast are different problems.
+    const H = Math.max(1, Math.min(opts.maxHorizon || 24, Math.floor(nShortest / 3)));
+    // Direct training multiplies rows by the horizon, so a wide panel can blow
+    // past anything a browser should attempt. Thin by striding over origins,
+    // which costs the oldest and most redundant windows rather than any horizon.
+    const maxRows = opts.maxRows || 6000;
+    const usableSeries = series.length;
+    const originsPer = Math.max(1, nShortest - maxLag);
+    const projected = usableSeries * originsPer * H;
+    const originStride = projected > maxRows ? Math.max(1, Math.ceil(projected / maxRows)) : 1;
+    const levelAt = function (ys, t) {
+      const L = Math.max(1, Math.min(m >= 2 ? m : 4, 12));
+      let level = 0, ln = 0;
+      for (let k = 1; k <= L && t - k >= 0; k++) { level += ys[t - k]; ln++; }
+      return ln ? level / ln : 0;
+    };
+
+    const X = [], yy = [], rowTime = [];
+    const staticsCache = [];
+    for (let s = 0; s < panel.length; s++) {
+      const ys = panel[s];
+      if (!ys || ys.length < maxLag + 4) { staticsCache.push(null); continue; }
+      const st = staticsOf(ys);
+      staticsCache.push(st);
+      // Stride from the most recent origin backwards, so the windows kept are
+      // the ones closest to the period being forecast.
+      for (let t = ys.length - 1; t >= maxLag; t -= originStride) {
+        const level = levelAt(ys, t);
+        if (!(Math.abs(level) > 1e-9)) continue;
+        const base = globalFeatures(ys, t, m, st, lags);
+        for (let hh = 1; hh <= H; hh++) {
+          const idx = t + hh - 1;
+          if (idx >= ys.length) break;
+          const targetRel = ys[idx] / level;
+          if (!isFinite(targetRel) || Math.abs(targetRel) > 20) continue;
+          // horizon, and where in the seasonal cycle the target period falls
+          const row = base.slice();
+          row.push(hh);
+          if (m >= 2) {
+            const ph = 2 * Math.PI * (idx % m) / m;
+            row.push(Math.sin(ph), Math.cos(ph));
+          } else row.push(0, 0);
+          X.push(row);
+          yy.push(targetRel);
+          rowTime.push(t / ys.length);
+        }
+      }
+    }
+    if (X.length < (opts.minRows || 120)) return null;
+
+    /** Assemble the prediction row for one origin and horizon. */
+    const rowFor = function (ys, t, hh, st) {
+      const row = globalFeatures(ys, t, m, st, lags);
+      row.push(hh);
+      const idx = t + hh - 1;
+      if (m >= 2) {
+        const ph = 2 * Math.PI * (idx % m) / m;
+        row.push(Math.sin(ph), Math.cos(ph));
+      } else row.push(0, 0);
+      return row;
+    };
+
+    const model = learner === 'mlp'
+      ? global.MLP.train(X, yy, Object.assign({ hidden: 20, epochs: 160 }, opts.mlp || {}))
+      : global.GBM.train(X, yy, Object.assign({
+        nTrees: 300, learningRate: 0.06, maxDepth: 4,
+        minSamplesLeaf: Math.max(5, Math.round(X.length / 200)),
+        rowTime: rowTime
+      }, opts.gbm || {}));
+    if (!model) return null;
+
+    const tStat = staticsCache[targetIndex] || staticsOf(target);
+    const n = target.length;
+
+    // In-sample one-step fitted values for the target series only.
+    const fitted = new Array(n).fill(null);
+    for (let t = maxLag; t < n; t++) {
+      const level = levelAt(target, t);
+      if (!(Math.abs(level) > 1e-9)) continue;
+      fitted[t] = model.predictRow(rowFor(target, t, 1, tStat)) * level;
+    }
+    for (let i = 0; i < n; i++) if (fitted[i] == null || !isFinite(fitted[i])) fitted[i] = target[i];
+    const resid = target.map((v, i) => v - fitted[i]);
+    const eff = resid.slice(maxLag);
+    const sse = N.sum(eff.map((e) => e * e));
+    const sigma2 = sse / Math.max(1, eff.length - 1);
+    const ic = M.infoCriteria(gaussianLogLik(sse, Math.max(1, eff.length)), Math.min(model.nTrees || 30, 30), Math.max(1, eff.length));
+
+    return Object.assign({
+      name: (learner === 'mlp' ? 'Global neural network (' : 'Global gradient boosting (') + series.length + ' series)',
+      family: 'Global', spec: learner === 'mlp' ? 'NN-global' : 'GBM-global',
+      fitted: fitted, resid: resid, sigma2: sigma2,
+      panelSize: series.length, rows: X.length, trees: model.nTrees || null,
+      learner: learner,
+      describeParams: function () {
+        const core = learner === 'mlp'
+          ? 'two hidden layers of ' + model.hidden + ' units'
+          : model.nTrees + ' trees (early stopped)';
+        return series.length + ' series pooled, ' + X.length + ' training rows, ' +
+          core + ', ' + X[0].length + ' features, direct to h=' + H +
+          (originStride > 1 ? ', every ' + originStride + 'th origin' : '');
+      },
+      forecast: function (h) {
+        // Every horizon is predicted from the same, real origin — nothing the
+        // model produced is ever fed back to it as if it were an observation.
+        const t = target.length;
+        const level = levelAt(target, t);
+        const mean = [], sd = [];
+        for (let i = 0; i < h; i++) {
+          const hh = Math.min(i + 1, H);      // beyond training range, hold the furthest learned horizon
+          let v;
+          if (!(Math.abs(level) > 1e-9)) v = target[t - 1];
+          else {
+            const rel = model.predictRow(rowFor(target, t, hh, tStat));
+            v = isFinite(rel) ? rel * level : target[t - 1];
+          }
+          if (!isFinite(v)) v = target[t - 1];
+          mean.push(v);
+          sd.push(Math.sqrt(sigma2 * Math.min(i + 1, H)));
+        }
+        return analytic(mean, sd);
+      }
+    }, ic);
+  };
+
+  /* =====================================================================
    * Intermittent demand
    * ===================================================================*/
 
@@ -4653,6 +5339,46 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       add('stl_arima', 'Decomposition', (ty, tm) => MD.fitSTLHybrid(ty, tm, 'arima'));
     }
 
+    /* -- global (cross-series) learning --------------------------------- */
+    // Only when the file actually carries a panel to pool. Each validation
+    // window retrains on the panel truncated to that window, so the comparison
+    // against the per-series methods stays honest.
+    const panel = context && context.panel;
+    if (panel && panel.series && panel.series.length >= 4) {
+      const gHorizon = (context && context.horizon) || 12;
+      const lam = panel.lambda;
+      add('global_gbm', 'Global', function (ty, tm) {
+        // `ty` is on the modelling scale; the panel is raw, so the training
+        // window is taken by length, which lines up because every series in the
+        // file shares the same period columns.
+        const cut = panel.series.map((sr) => sr.slice(0, ty.length));
+        const f = MD.fitGlobalGBM(cut, panel.targetIndex, tm, { maxHorizon: gHorizon });
+        if (!f || lam == null) return f;
+        // Present fitted values, residuals and forecasts on the modelling scale.
+        const fittedT = ST.boxCox(f.fitted.map((v) => Math.max(v, 1e-9)), lam);
+        const residT = ty.map((v, i) => v - fittedT[i]);
+        // sigma2 MUST move to the transformed scale with everything else. Left
+        // on the raw scale it is a variance in units of the original data, and
+        // downstream it is used as a log-scale variance — in the back-transform
+        // bias correction above all, where it multiplies the forecast by
+        // (1 + sigma2/2) and turns a correct number into an astronomical one.
+        const s2T = N.variance(residT.filter(isFinite).slice(4)) || 1e-8;
+        const inner = f.forecast;
+        return Object.assign({}, f, {
+          fitted: fittedT,
+          resid: residT,
+          sigma2: s2T,
+          forecast: function (h) {
+            const raw = inner(h);
+            const mean = ST.boxCox(raw.mean.map((v) => Math.max(v, 1e-9)), lam);
+            const sd = [];
+            for (let i = 0; i < h; i++) sd.push(Math.sqrt(Math.max(1e-12, s2T * Math.min(i + 1, h))));
+            return { mean: mean, sd: sd };
+          }
+        });
+      });
+    }
+
     /* -- intermittent demand ------------------------------------------- */
     const pattern = ST.demandPattern(y);
     if (pattern.intermittent) {
@@ -4954,6 +5680,40 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     return w.map((v, i) => lam * v + (1 - lam) * equal[i]);
   };
 
+
+  /**
+   * Reject numerically impossible forecasts.
+   *
+   * Every model here is capable of producing a finite but absurd number under
+   * the wrong conditions — a near-singular back-transform, a runaway
+   * multiplicative trend, a degenerate fit. Shipping such a number is worse than
+   * refusing it, because it looks like a forecast. The envelope is deliberately
+   * generous: twenty times the historical range beyond either end is far outside
+   * anything a real forecast produces, so this only ever catches breakage.
+   *
+   * @returns {{clamped:number}} how many values were outside the envelope
+   */
+  SEL.enforcePlausible = function (bands, history, floorAtZero) {
+    const lo = N.min(history), hi = N.max(history);
+    const range = Math.max(hi - lo, Math.abs(hi) * 0.01, 1e-9);
+    const ceiling = hi + 20 * range;
+    const basement = floorAtZero ? Math.max(0, lo - 20 * range) : lo - 20 * range;
+    let clamped = 0;
+    const fix = function (arr) {
+      for (let i = 0; i < arr.length; i++) {
+        if (!isFinite(arr[i])) { arr[i] = hi; clamped++; continue; }
+        if (arr[i] > ceiling) { arr[i] = ceiling; clamped++; }
+        else if (arr[i] < basement) { arr[i] = basement; clamped++; }
+      }
+    };
+    fix(bands.mean);
+    Object.keys(bands.levels).forEach(function (lv) {
+      fix(bands.levels[lv].lower);
+      fix(bands.levels[lv].upper);
+    });
+    return { clamped: clamped };
+  };
+
   /* ------------------------------------------------------------- pipeline */
 
   const yieldToUI = () => new Promise((r) => setTimeout(r, 0));
@@ -4991,6 +5751,13 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     } else if (opts.transform != null && opts.transform !== 'none' && isFinite(+opts.transform)) {
       lambda = +opts.transform;
     }
+    // A negative lambda puts an asymptote in the back-transform: the inverse is
+    // (lambda·v + 1)^(1/lambda), so as v approaches -1/lambda from below the
+    // result runs to infinity. A forecast that drifts anywhere near it returns
+    // an astronomical number rather than a wrong one. Restricting lambda to
+    // [0, 2] removes the asymptote entirely while keeping the log and every
+    // power transform that business data actually needs.
+    if (lambda !== null) lambda = N.clamp(lambda, 0, 2);
     if (lambda !== null && N.min(yRaw) > 0) y = ST.boxCox(yRaw, lambda);
     else lambda = null;
 
@@ -5026,10 +5793,24 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     } catch (e) { arimaBestFull = null; }
 
     /* --- registry and CV plan ---------------------------------------- */
-    const registry = SEL.buildRegistry(y, m, {
-      etsSpec: etsSpec, arimaOrder: arimaOrder, periods: opts.periods
-    });
+    // The global model keeps the RAW panel and presents its output on whatever
+    // scale the pipeline is working in.
+    //
+    // It has its own variance handling — every target is a ratio to a trailing
+    // level — and that framing needs a genuine ratio scale to work on. Handing
+    // it a Box-Cox series instead collapses the framing: at lambda = -1 the
+    // transformed values all sit just under 1, so every ratio is ~1.000 and the
+    // signal disappears into rounding. Fitting raw and transforming the output
+    // keeps both the model and the comparison on the scale each needs.
+    const panelForModel = opts.panel && opts.panel.series && opts.panel.series.length >= 4
+      ? { series: opts.panel.series, targetIndex: opts.panel.targetIndex, lambda: lambda }
+      : null;
+
     const plan = SEL.cvPlan(n, m, horizon, { maxFolds: opts.maxFolds, periods: opts.periods });
+    const registry = SEL.buildRegistry(y, m, {
+      etsSpec: etsSpec, arimaOrder: arimaOrder, periods: opts.periods, panel: panelForModel,
+      horizon: Math.max(horizon, plan ? plan.h : horizon)
+    });
 
     /* --- evaluate every candidate ------------------------------------ */
     const results = [];
@@ -5229,7 +6010,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       croston: 3, sba: 3, tsb: 4,
       hw_add: 5, hw_add_damped: 6, hw_mult: 6, hw_mult_damped: 7, theta_classic: 3, bagged_ets: 7,
       fourier: 5, ets_auto: 6, arima_auto: 7, stl_ets: 7, stl_arima: 8,
-      mstl_ets: 8, mstl_arima: 9, ensemble: 9
+      mstl_ets: 8, mstl_arima: 9, global_gbm: 9, ensemble: 9
     };
     let winner = rank[0];
     if (usedCV && winner.cv) {
@@ -5254,8 +6035,12 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     let fittedOriginal = winner.model.fitted.slice();
     if (lambda !== null) {
       const backMean = ST.invBoxCox(bands.mean, lambda);
-      // Bias adjustment so the point forecast stays a mean, not a median.
-      const s2 = winner.model.sigma2;
+      // Bias adjustment so the point forecast stays a mean, not a median. The
+      // variance is capped at the variance of the transformed series itself: a
+      // residual variance larger than that means the model failed, and applying
+      // it as a correction would distort the forecast far more than the missing
+      // adjustment ever could.
+      const s2 = Math.min(winner.model.sigma2, N.variance(y));
       const adjusted = backMean.map(function (v, i) {
         if (lambda === 0) return v * (1 + s2 / 2);
         return v * (1 + (s2 * (1 - lambda)) / (2 * Math.pow(Math.max(v, 1e-9), 2 * lambda)));
@@ -5271,6 +6056,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       fittedOriginal = ST.invBoxCox(fittedOriginal, lambda);
     }
 
+    const plausibility = SEL.enforcePlausible(bands, yRaw, floorAtZero);
     const residOriginal = yRaw.map((v, i) => v - fittedOriginal[i]);
 
     return {
@@ -5287,10 +6073,12 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       fitted: fittedOriginal,
       resid: residOriginal,
       periodFromData: periodFromData,
+      panelSize: panelForModel && panelForModel.series ? panelForModel.series.length : 0,
       etsSearch: { best: etsBestFull, spec: etsSpec, considered: cands.length },
       arimaSearch: { best: arimaBestFull, order: arimaOrder, considered: arimaBestFull ? arimaBestFull.searchSize : 0 },
       scale: SEL.scaleFactor(yRaw, m),
-      calibration: calibration
+      calibration: calibration,
+      plausibility: plausibility
     };
   };
 
@@ -5317,7 +6105,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       : { levels: {}, n: 0, raw: {} };
     let bands = SEL.buildIntervals(rawFc, lv, run.lambda === null && floorAtZero, calibration.levels);
     if (run.lambda !== null) {
-      const s2 = result.model.sigma2;
+      const s2 = Math.min(result.model.sigma2, N.variance(run.yModel || run.y));
       const backMean = ST.invBoxCox(bands.mean, run.lambda);
       const adjusted = backMean.map(function (v) {
         if (run.lambda === 0) return v * (1 + s2 / 2);
@@ -5332,6 +6120,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       });
       bands = { mean: adjusted.map((v) => (floorAtZero ? Math.max(0, v) : v)), levels: newLevels };
     }
+    SEL.enforcePlausible(bands, run.y, floorAtZero);
     let fitted = result.model.fitted.slice();
     if (run.lambda !== null) fitted = ST.invBoxCox(fitted, run.lambda);
     return {
@@ -6727,6 +7516,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       horizon: 12,
       transform: 'auto',
       levels: '80,95',
+      useGlobal: false,
       showFitted: true,
       showBands: true,
       showOutliers: true
@@ -6970,6 +7760,49 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     });
   }
 
+
+  /**
+   * Whether the loaded file carries a usable panel for cross-series learning,
+   * and if not, what is missing. A global model is trained on every series at
+   * once, so unlike everything else in the app it depends on the file as a
+   * whole rather than on the selected series.
+   */
+  function panelStatus() {
+    if (!state.dataset) return { ok: false, reason: 'no data' };
+    const prepared = state.dataset.series.map(function (sr) {
+      return DATA.prepareSeries(sr.values).values;
+    }).filter((v) => v.length >= 12);
+    const m = seasonalPeriod();
+    const shortest = prepared.length ? Math.min.apply(null, prepared.map((v) => v.length)) : 0;
+    const need = m >= 2 ? m + 14 : 18;
+    const enoughSeries = prepared.length >= 4;
+    const enoughHistory = shortest >= need;
+    return {
+      ok: enoughSeries && enoughHistory,
+      count: prepared.length,
+      shortest: shortest,
+      need: need,
+      enoughSeries: enoughSeries,
+      enoughHistory: enoughHistory,
+      series: prepared
+    };
+  }
+
+  function panelForRun() {
+    const st = panelStatus();
+    if (!st.ok || !state.settings.useGlobal) return null;
+    const active = activeSeries();
+    const list = [], names = [];
+    let targetIndex = 0;
+    state.dataset.series.forEach(function (sr) {
+      const v = DATA.prepareSeries(sr.values).values;
+      if (v.length < 12) return;
+      if (sr.id === active.id) targetIndex = list.length;
+      list.push(v); names.push(sr.name);
+    });
+    return { series: list, targetIndex: targetIndex, names: names };
+  }
+
   /* ------------------------------------------------------- forecasting */
 
   async function runForecast() {
@@ -6989,6 +7822,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
         levels: levels,
         transform: state.settings.transform,
         periods: multiPeriods.length >= 2 ? multiPeriods : null,
+        panel: panelForRun(),
         progress: function (info) {
           state.progress = info;
           const bar = $('#progress-bar'), lbl = $('#progress-text');
@@ -7061,7 +7895,8 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       '<textarea class="textarea" id="paste-area" spellcheck="false" placeholder="Region\tJan 2023\tFeb 2023\tMar 2023\nNorth\t1200\t1350\t1290\nSouth\t880\t910\t975"></textarea>' +
       '<div style="display:flex;gap:7px;margin-top:8px">' +
       '<button class="btn btn--primary" id="btn-paste" style="flex:1">Load pasted data</button>' +
-      '<button class="btn" id="btn-sample">Sample</button>' +
+      '<button class="btn" id="btn-sample" title="Four regions and a group total — shows hierarchy reconciliation">Regions</button>' +
+      '<button class="btn" id="btn-sample-panel" title="40 product lines — shows cross-series learning">Panel</button>' +
       '</div>' +
       '</div>';
 
@@ -7160,6 +7995,27 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
         '</select>' +
         '</div>';
 
+      const ps = panelStatus();
+      h += '<div class="field">' +
+        '<div class="field-label"><span>Cross-series learning</span></div>' +
+        (ps.ok
+          ? '<label class="checkline"><input type="checkbox" id="use-global"' +
+            (state.settings.useGlobal ? ' checked' : '') + '>' +
+            '<span>Learn across all ' + ps.count + ' series</span></label>' +
+            '<div class="field-hint">Trains one gradient-boosted model on every series in the file at once, ' +
+            'so a pattern seen in many of them informs the ones where the evidence is thin — the approach that ' +
+            'won the M5 competition. It joins the comparison like any other method and only wins if it earns it. ' +
+            'Adds roughly 10–20 seconds.</div>'
+          : '<div class="field-hint">' +
+            (!ps.enoughSeries
+              ? 'A global model learns across many related series at once. This file has ' +
+                (ps.count || 0) + ' usable ' + (ps.count === 1 ? 'series' : 'series') + ' — it needs at least 4, ' +
+                'and works best with dozens. Load a file with one row per product, region or account.'
+              : 'The series here are too short to pool: the shortest has ' + ps.shortest +
+                ' periods and at least ' + ps.need + ' are needed to build the lagged features.') +
+            '</div>') +
+        '</div>';
+
       h += '<button class="btn btn--primary btn--block btn--lg" id="btn-forecast"' + (state.busy ? ' disabled' : '') + '>' +
         (state.busy ? '<span class="spinner"></span>Working…' : ICON.play + 'Generate forecast') +
         '</button>';
@@ -7197,7 +8053,14 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     if (sampleBtn) sampleBtn.addEventListener('click', function () {
       const csv = buildSample();
       $('#paste-area').value = csv;
-      loadGrid(DATA.parseDelimited(csv), 'sample dataset');
+      loadGrid(DATA.parseDelimited(csv), 'regional sample');
+    });
+    const panelBtn = $('#btn-sample-panel');
+    if (panelBtn) panelBtn.addEventListener('click', function () {
+      const csv = buildPanelSample();
+      $('#paste-area').value = csv;
+      state.settings.useGlobal = true;   // this sample exists to show the panel model
+      loadGrid(DATA.parseDelimited(csv), 'product panel sample');
     });
 
     $$('.seg [data-orient]').forEach(function (b) {
@@ -7244,6 +8107,12 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     if (tr) tr.addEventListener('change', function () { state.settings.transform = this.value; state.run = null; render(); });
     const lv = $('#levels-select');
     if (lv) lv.addEventListener('change', function () { state.settings.levels = this.value; if (state.run) render(); });
+
+    const ug = $('#use-global');
+    if (ug) ug.addEventListener('change', function () {
+      state.settings.useGlobal = this.checked;
+      state.run = null; render();
+    });
 
     const fc = $('#btn-forecast');
     if (fc) fc.addEventListener('click', runForecast);
@@ -7702,6 +8571,15 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       bits.push('The history is too short for rolling-origin validation, so methods were ranked by corrected Akaike information criterion (AICc) on the full sample instead. Treat the comparison as indicative.');
     }
     if (isFinite(r.aicc)) bits.push('AICc is ' + r.aicc.toFixed(1) + ' with ' + Math.round(r.k) + ' estimated parameters.');
+    if (run.panelSize >= 4) {
+      const usedGlobal = r.id === 'global_gbm' ||
+        (r.members && r.members.indexOf('global_gbm') >= 0);
+      bits.push(usedGlobal
+        ? 'This forecast draws on a model trained across all ' + run.panelSize + ' series in the file at once, ' +
+          'not only on this one — shared behaviour learned from the whole panel is being applied here.'
+        : 'A model trained across all ' + run.panelSize + ' series was in the comparison but did not win here, ' +
+          'so this series is forecast from its own history.');
+    }
     if (run.periodFromData || periodSource() === 'data') {
       bits.push('The seasonal period of ' + run.m + ' was recovered from the values themselves, because the column headers carry no calendar.');
     }
@@ -7811,9 +8689,15 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
 
         let run = null;
         try {
+          const pf = panelForRun();
+          if (pf) {
+            const idx = pf.names.indexOf(entry.name);
+            if (idx >= 0) pf.targetIndex = idx;
+          }
           run = await SELECT.run(prep.values, seasonalPeriod(), {
             horizon: horizon, levels: levels, transform: state.settings.transform,
             periods: periods.length >= 2 ? periods : null,
+            panel: pf,
             progress: function () {}
           });
         } catch (e) { run = null; }
@@ -8550,6 +9434,38 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       totals.push(s);
     }
     lines.push(totals.join(','));
+    return lines.join('\n');
+  }
+
+  /**
+   * A panel of related product lines: one shared seasonal shape carried at
+   * different strengths, individual levels, growth rates and noise. This is the
+   * shape of data a global model is for — no single line has enough history to
+   * pin its own seasonality down, but forty of them together do.
+   */
+  function buildPanelSample() {
+    const rand = N.rng(41723);
+    function g() { let u = 0, v = 0; while (u === 0) u = rand(); while (v === 0) v = rand(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const shape = [0.74, 0.79, 0.96, 1.03, 1.11, 1.19, 0.86, 0.71, 1.06, 1.17, 1.32, 1.12];
+    const families = ['Fasteners', 'Bearings', 'Seals', 'Valves', 'Couplings', 'Gaskets', 'Actuators', 'Filters'];
+    const nMonths = 42, startYear = 2022, nLines = 40;
+    const header = ['Product line'];
+    for (let i = 0; i < nMonths; i++) header.push(months[i % 12] + ' ' + (startYear + Math.floor(i / 12)));
+    const lines = [header.join(',')];
+    for (let k = 0; k < nLines; k++) {
+      const name = families[k % families.length] + ' ' + String(100 + k);
+      const level = 120 + 3400 * Math.abs(g());
+      const growth = -0.002 + 0.010 * rand();
+      const amp = 0.55 + 0.85 * rand();          // how strongly this line follows the shared shape
+      const noise = 0.05 + 0.06 * rand();
+      const row = [name];
+      for (let i = 0; i < nMonths; i++) {
+        const seas = 1 + (shape[i % 12] - 1) * amp;
+        row.push(Math.max(1, Math.round(level * Math.pow(1 + growth, i) * seas * (1 + noise * g()))));
+      }
+      lines.push(row.join(','));
+    }
     return lines.join('\n');
   }
 

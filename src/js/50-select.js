@@ -186,6 +186,46 @@
       add('stl_arima', 'Decomposition', (ty, tm) => MD.fitSTLHybrid(ty, tm, 'arima'));
     }
 
+    /* -- global (cross-series) learning --------------------------------- */
+    // Only when the file actually carries a panel to pool. Each validation
+    // window retrains on the panel truncated to that window, so the comparison
+    // against the per-series methods stays honest.
+    const panel = context && context.panel;
+    if (panel && panel.series && panel.series.length >= 4) {
+      const gHorizon = (context && context.horizon) || 12;
+      const lam = panel.lambda;
+      add('global_gbm', 'Global', function (ty, tm) {
+        // `ty` is on the modelling scale; the panel is raw, so the training
+        // window is taken by length, which lines up because every series in the
+        // file shares the same period columns.
+        const cut = panel.series.map((sr) => sr.slice(0, ty.length));
+        const f = MD.fitGlobalGBM(cut, panel.targetIndex, tm, { maxHorizon: gHorizon });
+        if (!f || lam == null) return f;
+        // Present fitted values, residuals and forecasts on the modelling scale.
+        const fittedT = ST.boxCox(f.fitted.map((v) => Math.max(v, 1e-9)), lam);
+        const residT = ty.map((v, i) => v - fittedT[i]);
+        // sigma2 MUST move to the transformed scale with everything else. Left
+        // on the raw scale it is a variance in units of the original data, and
+        // downstream it is used as a log-scale variance — in the back-transform
+        // bias correction above all, where it multiplies the forecast by
+        // (1 + sigma2/2) and turns a correct number into an astronomical one.
+        const s2T = N.variance(residT.filter(isFinite).slice(4)) || 1e-8;
+        const inner = f.forecast;
+        return Object.assign({}, f, {
+          fitted: fittedT,
+          resid: residT,
+          sigma2: s2T,
+          forecast: function (h) {
+            const raw = inner(h);
+            const mean = ST.boxCox(raw.mean.map((v) => Math.max(v, 1e-9)), lam);
+            const sd = [];
+            for (let i = 0; i < h; i++) sd.push(Math.sqrt(Math.max(1e-12, s2T * Math.min(i + 1, h))));
+            return { mean: mean, sd: sd };
+          }
+        });
+      });
+    }
+
     /* -- intermittent demand ------------------------------------------- */
     const pattern = ST.demandPattern(y);
     if (pattern.intermittent) {
@@ -487,6 +527,40 @@
     return w.map((v, i) => lam * v + (1 - lam) * equal[i]);
   };
 
+
+  /**
+   * Reject numerically impossible forecasts.
+   *
+   * Every model here is capable of producing a finite but absurd number under
+   * the wrong conditions — a near-singular back-transform, a runaway
+   * multiplicative trend, a degenerate fit. Shipping such a number is worse than
+   * refusing it, because it looks like a forecast. The envelope is deliberately
+   * generous: twenty times the historical range beyond either end is far outside
+   * anything a real forecast produces, so this only ever catches breakage.
+   *
+   * @returns {{clamped:number}} how many values were outside the envelope
+   */
+  SEL.enforcePlausible = function (bands, history, floorAtZero) {
+    const lo = N.min(history), hi = N.max(history);
+    const range = Math.max(hi - lo, Math.abs(hi) * 0.01, 1e-9);
+    const ceiling = hi + 20 * range;
+    const basement = floorAtZero ? Math.max(0, lo - 20 * range) : lo - 20 * range;
+    let clamped = 0;
+    const fix = function (arr) {
+      for (let i = 0; i < arr.length; i++) {
+        if (!isFinite(arr[i])) { arr[i] = hi; clamped++; continue; }
+        if (arr[i] > ceiling) { arr[i] = ceiling; clamped++; }
+        else if (arr[i] < basement) { arr[i] = basement; clamped++; }
+      }
+    };
+    fix(bands.mean);
+    Object.keys(bands.levels).forEach(function (lv) {
+      fix(bands.levels[lv].lower);
+      fix(bands.levels[lv].upper);
+    });
+    return { clamped: clamped };
+  };
+
   /* ------------------------------------------------------------- pipeline */
 
   const yieldToUI = () => new Promise((r) => setTimeout(r, 0));
@@ -524,6 +598,13 @@
     } else if (opts.transform != null && opts.transform !== 'none' && isFinite(+opts.transform)) {
       lambda = +opts.transform;
     }
+    // A negative lambda puts an asymptote in the back-transform: the inverse is
+    // (lambda·v + 1)^(1/lambda), so as v approaches -1/lambda from below the
+    // result runs to infinity. A forecast that drifts anywhere near it returns
+    // an astronomical number rather than a wrong one. Restricting lambda to
+    // [0, 2] removes the asymptote entirely while keeping the log and every
+    // power transform that business data actually needs.
+    if (lambda !== null) lambda = N.clamp(lambda, 0, 2);
     if (lambda !== null && N.min(yRaw) > 0) y = ST.boxCox(yRaw, lambda);
     else lambda = null;
 
@@ -559,10 +640,24 @@
     } catch (e) { arimaBestFull = null; }
 
     /* --- registry and CV plan ---------------------------------------- */
-    const registry = SEL.buildRegistry(y, m, {
-      etsSpec: etsSpec, arimaOrder: arimaOrder, periods: opts.periods
-    });
+    // The global model keeps the RAW panel and presents its output on whatever
+    // scale the pipeline is working in.
+    //
+    // It has its own variance handling — every target is a ratio to a trailing
+    // level — and that framing needs a genuine ratio scale to work on. Handing
+    // it a Box-Cox series instead collapses the framing: at lambda = -1 the
+    // transformed values all sit just under 1, so every ratio is ~1.000 and the
+    // signal disappears into rounding. Fitting raw and transforming the output
+    // keeps both the model and the comparison on the scale each needs.
+    const panelForModel = opts.panel && opts.panel.series && opts.panel.series.length >= 4
+      ? { series: opts.panel.series, targetIndex: opts.panel.targetIndex, lambda: lambda }
+      : null;
+
     const plan = SEL.cvPlan(n, m, horizon, { maxFolds: opts.maxFolds, periods: opts.periods });
+    const registry = SEL.buildRegistry(y, m, {
+      etsSpec: etsSpec, arimaOrder: arimaOrder, periods: opts.periods, panel: panelForModel,
+      horizon: Math.max(horizon, plan ? plan.h : horizon)
+    });
 
     /* --- evaluate every candidate ------------------------------------ */
     const results = [];
@@ -762,7 +857,7 @@
       croston: 3, sba: 3, tsb: 4,
       hw_add: 5, hw_add_damped: 6, hw_mult: 6, hw_mult_damped: 7, theta_classic: 3, bagged_ets: 7,
       fourier: 5, ets_auto: 6, arima_auto: 7, stl_ets: 7, stl_arima: 8,
-      mstl_ets: 8, mstl_arima: 9, ensemble: 9
+      mstl_ets: 8, mstl_arima: 9, global_gbm: 9, ensemble: 9
     };
     let winner = rank[0];
     if (usedCV && winner.cv) {
@@ -787,8 +882,12 @@
     let fittedOriginal = winner.model.fitted.slice();
     if (lambda !== null) {
       const backMean = ST.invBoxCox(bands.mean, lambda);
-      // Bias adjustment so the point forecast stays a mean, not a median.
-      const s2 = winner.model.sigma2;
+      // Bias adjustment so the point forecast stays a mean, not a median. The
+      // variance is capped at the variance of the transformed series itself: a
+      // residual variance larger than that means the model failed, and applying
+      // it as a correction would distort the forecast far more than the missing
+      // adjustment ever could.
+      const s2 = Math.min(winner.model.sigma2, N.variance(y));
       const adjusted = backMean.map(function (v, i) {
         if (lambda === 0) return v * (1 + s2 / 2);
         return v * (1 + (s2 * (1 - lambda)) / (2 * Math.pow(Math.max(v, 1e-9), 2 * lambda)));
@@ -804,6 +903,7 @@
       fittedOriginal = ST.invBoxCox(fittedOriginal, lambda);
     }
 
+    const plausibility = SEL.enforcePlausible(bands, yRaw, floorAtZero);
     const residOriginal = yRaw.map((v, i) => v - fittedOriginal[i]);
 
     return {
@@ -820,10 +920,12 @@
       fitted: fittedOriginal,
       resid: residOriginal,
       periodFromData: periodFromData,
+      panelSize: panelForModel && panelForModel.series ? panelForModel.series.length : 0,
       etsSearch: { best: etsBestFull, spec: etsSpec, considered: cands.length },
       arimaSearch: { best: arimaBestFull, order: arimaOrder, considered: arimaBestFull ? arimaBestFull.searchSize : 0 },
       scale: SEL.scaleFactor(yRaw, m),
-      calibration: calibration
+      calibration: calibration,
+      plausibility: plausibility
     };
   };
 
@@ -850,7 +952,7 @@
       : { levels: {}, n: 0, raw: {} };
     let bands = SEL.buildIntervals(rawFc, lv, run.lambda === null && floorAtZero, calibration.levels);
     if (run.lambda !== null) {
-      const s2 = result.model.sigma2;
+      const s2 = Math.min(result.model.sigma2, N.variance(run.yModel || run.y));
       const backMean = ST.invBoxCox(bands.mean, run.lambda);
       const adjusted = backMean.map(function (v) {
         if (run.lambda === 0) return v * (1 + s2 / 2);
@@ -865,6 +967,7 @@
       });
       bands = { mean: adjusted.map((v) => (floorAtZero ? Math.max(0, v) : v)), levels: newLevels };
     }
+    SEL.enforcePlausible(bands, run.y, floorAtZero);
     let fitted = result.model.fitted.slice();
     if (run.lambda !== null) fitted = ST.invBoxCox(fitted, run.lambda);
     return {

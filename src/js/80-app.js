@@ -30,6 +30,7 @@
       horizon: 12,
       transform: 'auto',
       levels: '80,95',
+      useGlobal: false,
       showFitted: true,
       showBands: true,
       showOutliers: true
@@ -273,6 +274,49 @@
     });
   }
 
+
+  /**
+   * Whether the loaded file carries a usable panel for cross-series learning,
+   * and if not, what is missing. A global model is trained on every series at
+   * once, so unlike everything else in the app it depends on the file as a
+   * whole rather than on the selected series.
+   */
+  function panelStatus() {
+    if (!state.dataset) return { ok: false, reason: 'no data' };
+    const prepared = state.dataset.series.map(function (sr) {
+      return DATA.prepareSeries(sr.values).values;
+    }).filter((v) => v.length >= 12);
+    const m = seasonalPeriod();
+    const shortest = prepared.length ? Math.min.apply(null, prepared.map((v) => v.length)) : 0;
+    const need = m >= 2 ? m + 14 : 18;
+    const enoughSeries = prepared.length >= 4;
+    const enoughHistory = shortest >= need;
+    return {
+      ok: enoughSeries && enoughHistory,
+      count: prepared.length,
+      shortest: shortest,
+      need: need,
+      enoughSeries: enoughSeries,
+      enoughHistory: enoughHistory,
+      series: prepared
+    };
+  }
+
+  function panelForRun() {
+    const st = panelStatus();
+    if (!st.ok || !state.settings.useGlobal) return null;
+    const active = activeSeries();
+    const list = [], names = [];
+    let targetIndex = 0;
+    state.dataset.series.forEach(function (sr) {
+      const v = DATA.prepareSeries(sr.values).values;
+      if (v.length < 12) return;
+      if (sr.id === active.id) targetIndex = list.length;
+      list.push(v); names.push(sr.name);
+    });
+    return { series: list, targetIndex: targetIndex, names: names };
+  }
+
   /* ------------------------------------------------------- forecasting */
 
   async function runForecast() {
@@ -292,6 +336,7 @@
         levels: levels,
         transform: state.settings.transform,
         periods: multiPeriods.length >= 2 ? multiPeriods : null,
+        panel: panelForRun(),
         progress: function (info) {
           state.progress = info;
           const bar = $('#progress-bar'), lbl = $('#progress-text');
@@ -364,7 +409,8 @@
       '<textarea class="textarea" id="paste-area" spellcheck="false" placeholder="Region\tJan 2023\tFeb 2023\tMar 2023\nNorth\t1200\t1350\t1290\nSouth\t880\t910\t975"></textarea>' +
       '<div style="display:flex;gap:7px;margin-top:8px">' +
       '<button class="btn btn--primary" id="btn-paste" style="flex:1">Load pasted data</button>' +
-      '<button class="btn" id="btn-sample">Sample</button>' +
+      '<button class="btn" id="btn-sample" title="Four regions and a group total — shows hierarchy reconciliation">Regions</button>' +
+      '<button class="btn" id="btn-sample-panel" title="40 product lines — shows cross-series learning">Panel</button>' +
       '</div>' +
       '</div>';
 
@@ -463,6 +509,27 @@
         '</select>' +
         '</div>';
 
+      const ps = panelStatus();
+      h += '<div class="field">' +
+        '<div class="field-label"><span>Cross-series learning</span></div>' +
+        (ps.ok
+          ? '<label class="checkline"><input type="checkbox" id="use-global"' +
+            (state.settings.useGlobal ? ' checked' : '') + '>' +
+            '<span>Learn across all ' + ps.count + ' series</span></label>' +
+            '<div class="field-hint">Trains one gradient-boosted model on every series in the file at once, ' +
+            'so a pattern seen in many of them informs the ones where the evidence is thin — the approach that ' +
+            'won the M5 competition. It joins the comparison like any other method and only wins if it earns it. ' +
+            'Adds roughly 10–20 seconds.</div>'
+          : '<div class="field-hint">' +
+            (!ps.enoughSeries
+              ? 'A global model learns across many related series at once. This file has ' +
+                (ps.count || 0) + ' usable ' + (ps.count === 1 ? 'series' : 'series') + ' — it needs at least 4, ' +
+                'and works best with dozens. Load a file with one row per product, region or account.'
+              : 'The series here are too short to pool: the shortest has ' + ps.shortest +
+                ' periods and at least ' + ps.need + ' are needed to build the lagged features.') +
+            '</div>') +
+        '</div>';
+
       h += '<button class="btn btn--primary btn--block btn--lg" id="btn-forecast"' + (state.busy ? ' disabled' : '') + '>' +
         (state.busy ? '<span class="spinner"></span>Working…' : ICON.play + 'Generate forecast') +
         '</button>';
@@ -500,7 +567,14 @@
     if (sampleBtn) sampleBtn.addEventListener('click', function () {
       const csv = buildSample();
       $('#paste-area').value = csv;
-      loadGrid(DATA.parseDelimited(csv), 'sample dataset');
+      loadGrid(DATA.parseDelimited(csv), 'regional sample');
+    });
+    const panelBtn = $('#btn-sample-panel');
+    if (panelBtn) panelBtn.addEventListener('click', function () {
+      const csv = buildPanelSample();
+      $('#paste-area').value = csv;
+      state.settings.useGlobal = true;   // this sample exists to show the panel model
+      loadGrid(DATA.parseDelimited(csv), 'product panel sample');
     });
 
     $$('.seg [data-orient]').forEach(function (b) {
@@ -547,6 +621,12 @@
     if (tr) tr.addEventListener('change', function () { state.settings.transform = this.value; state.run = null; render(); });
     const lv = $('#levels-select');
     if (lv) lv.addEventListener('change', function () { state.settings.levels = this.value; if (state.run) render(); });
+
+    const ug = $('#use-global');
+    if (ug) ug.addEventListener('change', function () {
+      state.settings.useGlobal = this.checked;
+      state.run = null; render();
+    });
 
     const fc = $('#btn-forecast');
     if (fc) fc.addEventListener('click', runForecast);
@@ -1005,6 +1085,15 @@
       bits.push('The history is too short for rolling-origin validation, so methods were ranked by corrected Akaike information criterion (AICc) on the full sample instead. Treat the comparison as indicative.');
     }
     if (isFinite(r.aicc)) bits.push('AICc is ' + r.aicc.toFixed(1) + ' with ' + Math.round(r.k) + ' estimated parameters.');
+    if (run.panelSize >= 4) {
+      const usedGlobal = r.id === 'global_gbm' ||
+        (r.members && r.members.indexOf('global_gbm') >= 0);
+      bits.push(usedGlobal
+        ? 'This forecast draws on a model trained across all ' + run.panelSize + ' series in the file at once, ' +
+          'not only on this one — shared behaviour learned from the whole panel is being applied here.'
+        : 'A model trained across all ' + run.panelSize + ' series was in the comparison but did not win here, ' +
+          'so this series is forecast from its own history.');
+    }
     if (run.periodFromData || periodSource() === 'data') {
       bits.push('The seasonal period of ' + run.m + ' was recovered from the values themselves, because the column headers carry no calendar.');
     }
@@ -1114,9 +1203,15 @@
 
         let run = null;
         try {
+          const pf = panelForRun();
+          if (pf) {
+            const idx = pf.names.indexOf(entry.name);
+            if (idx >= 0) pf.targetIndex = idx;
+          }
           run = await SELECT.run(prep.values, seasonalPeriod(), {
             horizon: horizon, levels: levels, transform: state.settings.transform,
             periods: periods.length >= 2 ? periods : null,
+            panel: pf,
             progress: function () {}
           });
         } catch (e) { run = null; }
@@ -1853,6 +1948,38 @@
       totals.push(s);
     }
     lines.push(totals.join(','));
+    return lines.join('\n');
+  }
+
+  /**
+   * A panel of related product lines: one shared seasonal shape carried at
+   * different strengths, individual levels, growth rates and noise. This is the
+   * shape of data a global model is for — no single line has enough history to
+   * pin its own seasonality down, but forty of them together do.
+   */
+  function buildPanelSample() {
+    const rand = N.rng(41723);
+    function g() { let u = 0, v = 0; while (u === 0) u = rand(); while (v === 0) v = rand(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const shape = [0.74, 0.79, 0.96, 1.03, 1.11, 1.19, 0.86, 0.71, 1.06, 1.17, 1.32, 1.12];
+    const families = ['Fasteners', 'Bearings', 'Seals', 'Valves', 'Couplings', 'Gaskets', 'Actuators', 'Filters'];
+    const nMonths = 42, startYear = 2022, nLines = 40;
+    const header = ['Product line'];
+    for (let i = 0; i < nMonths; i++) header.push(months[i % 12] + ' ' + (startYear + Math.floor(i / 12)));
+    const lines = [header.join(',')];
+    for (let k = 0; k < nLines; k++) {
+      const name = families[k % families.length] + ' ' + String(100 + k);
+      const level = 120 + 3400 * Math.abs(g());
+      const growth = -0.002 + 0.010 * rand();
+      const amp = 0.55 + 0.85 * rand();          // how strongly this line follows the shared shape
+      const noise = 0.05 + 0.06 * rand();
+      const row = [name];
+      for (let i = 0; i < nMonths; i++) {
+        const seas = 1 + (shape[i % 12] - 1) * amp;
+        row.push(Math.max(1, Math.round(level * Math.pow(1 + growth, i) * seas * (1 + noise * g()))));
+      }
+      lines.push(row.join(','));
+    }
     return lines.join('\n');
   }
 

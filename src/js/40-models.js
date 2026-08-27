@@ -1195,6 +1195,243 @@
   };
 
   /* =====================================================================
+   * Global (cross-series) learning
+   * ===================================================================*/
+
+  /**
+   * Feature row for one (series, time) pair, expressed RELATIVE to a recent
+   * level.
+   *
+   * This relative framing is the whole trick. A regression tree predicts a
+   * constant within each leaf, so it can never extrapolate beyond the target
+   * values it was trained on — handed raw levels it would saturate the moment a
+   * trending series left its training range, and it could not transfer anything
+   * between a series measured in millions and one measured in dozens. Dividing
+   * by a trailing level makes the target scale-free and roughly stationary, so
+   * one model can learn the *shape* of behaviour shared across every series in
+   * the panel and apply it at any magnitude.
+   */
+  function globalFeatures(y, t, m, statics, lags) {
+    const L = Math.max(1, Math.min(m >= 2 ? m : 4, 12));
+    let level = 0, ln = 0;
+    for (let k = 1; k <= L && t - k >= 0; k++) { level += y[t - k]; ln++; }
+    level = ln ? level / ln : 0;
+    const positive = level > 1e-9;
+    const rel = (v) => (positive ? v / level : v - level);
+
+    const row = [];
+    for (let i = 0; i < lags.length; i++) {
+      const idx = t - lags[i];
+      row.push(idx >= 0 ? rel(y[idx]) : NaN);
+    }
+    // rolling summaries over a few windows
+    [3, m >= 2 ? m : 6, m >= 2 ? 2 * m : 12].forEach(function (w) {
+      let sum = 0, cnt = 0, sq = 0;
+      for (let k = 1; k <= w && t - k >= 0; k++) { const v = y[t - k]; sum += v; sq += v * v; cnt++; }
+      if (!cnt) { row.push(NaN, NaN); return; }
+      const mu = sum / cnt;
+      row.push(rel(mu));
+      const varr = Math.max(0, sq / cnt - mu * mu);
+      row.push(positive ? Math.sqrt(varr) / level : Math.sqrt(varr));
+    });
+    // momentum: last step, and the same step a cycle ago
+    row.push(t - 2 >= 0 ? rel(y[t - 1]) - rel(y[t - 2]) : NaN);
+    if (m >= 2 && t - m - 1 >= 0) row.push(rel(y[t - 1]) - rel(y[t - 1 - m]));
+    else row.push(NaN);
+    // seasonal position, encoded cyclically so the model sees adjacency
+    if (m >= 2) {
+      const ph = 2 * Math.PI * (t % m) / m;
+      row.push(Math.sin(ph), Math.cos(ph), t % m);
+    } else row.push(0, 0, 0);
+    // where we are in the history, and who this series is
+    row.push(t / Math.max(1, y.length));
+    row.push(statics.cv, statics.seasonalStrength, statics.logScale, statics.zeroShare);
+    return row;
+  }
+
+  /**
+   * A single model trained across every series in the panel at once.
+   *
+   * Per-series models see only their own history. A global model sees the whole
+   * file, so a seasonal shape or a response to a level shift that appears in
+   * twenty segments is learned twenty times over and applied to the one segment
+   * where the evidence was thin. This is the approach that won M5, and it is
+   * why the panel matters: with three series there is nothing to pool, and with
+   * two hundred there is a great deal.
+   *
+   * @param {Array<Array<number>>} panel every series, aligned on the same periods
+   * @param {number} targetIndex which series to forecast
+   */
+  M.fitGlobalGBM = function (panel, targetIndex, m, opts) {
+    opts = opts || {};
+    const learner = opts.learner || 'gbm';
+    if (learner === 'gbm' && !global.GBM) return null;
+    if (learner === 'mlp' && !global.MLP) return null;
+    const series = panel.filter((sr) => sr && sr.length >= 12);
+    if (series.length < (opts.minSeries || 4)) return null;
+    const target = panel[targetIndex];
+    if (!target || target.length < 12) return null;
+
+    // The lag set has to fit the history. Demanding a two-cycle lag on three
+    // years of monthly data leaves almost no usable rows, and the model then
+    // learns from a handful of feature-poor examples — which measured markedly
+    // WORSE than per-series models rather than merely unhelpful.
+    const nShortest = Math.min.apply(null, series.map((sr) => sr.length));
+    const lags = [];
+    for (let i = 1; i <= Math.min(m >= 2 ? m : 6, 12); i++) lags.push(i);
+    if (m >= 2 && nShortest >= 2 * m + 10) lags.push(m + 1);
+    if (m >= 2 && nShortest >= 3 * m + 10) lags.push(2 * m);
+    const maxLag = Math.max.apply(null, lags) + 2;
+    // Each series must contribute a meaningful number of training rows.
+    const rowsPerSeries = nShortest - maxLag;
+    if (rowsPerSeries < (opts.minRowsPerSeries || 12)) return null;
+
+    // Static descriptors let one model condition on what kind of series it is.
+    const staticsOf = function (y) {
+      const mu = N.mean(y), sd = N.sd(y);
+      let seasonalStrength = 0;
+      if (m >= 2 && y.length >= 2 * m + 4) {
+        const dec = ST.stl(y, m);
+        if (dec) seasonalStrength = dec.seasonalStrength;
+      }
+      return {
+        cv: mu !== 0 ? Math.abs(sd / mu) : 0,
+        seasonalStrength: seasonalStrength,
+        logScale: Math.log(Math.max(1e-9, Math.abs(mu) + 1)),
+        zeroShare: y.filter((v) => v === 0).length / y.length
+      };
+    };
+
+    // Direct multi-horizon: a row is (series, origin, horizon) and the horizon is
+    // itself a feature. Recursive prediction feeds each forecast back in as if it
+    // were an observation, so its own error compounds over the horizon; training
+    // directly on the h-step target avoids that entirely and lets the model learn
+    // that a one-step and a twelve-step forecast are different problems.
+    const H = Math.max(1, Math.min(opts.maxHorizon || 24, Math.floor(nShortest / 3)));
+    // Direct training multiplies rows by the horizon, so a wide panel can blow
+    // past anything a browser should attempt. Thin by striding over origins,
+    // which costs the oldest and most redundant windows rather than any horizon.
+    const maxRows = opts.maxRows || 6000;
+    const usableSeries = series.length;
+    const originsPer = Math.max(1, nShortest - maxLag);
+    const projected = usableSeries * originsPer * H;
+    const originStride = projected > maxRows ? Math.max(1, Math.ceil(projected / maxRows)) : 1;
+    const levelAt = function (ys, t) {
+      const L = Math.max(1, Math.min(m >= 2 ? m : 4, 12));
+      let level = 0, ln = 0;
+      for (let k = 1; k <= L && t - k >= 0; k++) { level += ys[t - k]; ln++; }
+      return ln ? level / ln : 0;
+    };
+
+    const X = [], yy = [], rowTime = [];
+    const staticsCache = [];
+    for (let s = 0; s < panel.length; s++) {
+      const ys = panel[s];
+      if (!ys || ys.length < maxLag + 4) { staticsCache.push(null); continue; }
+      const st = staticsOf(ys);
+      staticsCache.push(st);
+      // Stride from the most recent origin backwards, so the windows kept are
+      // the ones closest to the period being forecast.
+      for (let t = ys.length - 1; t >= maxLag; t -= originStride) {
+        const level = levelAt(ys, t);
+        if (!(Math.abs(level) > 1e-9)) continue;
+        const base = globalFeatures(ys, t, m, st, lags);
+        for (let hh = 1; hh <= H; hh++) {
+          const idx = t + hh - 1;
+          if (idx >= ys.length) break;
+          const targetRel = ys[idx] / level;
+          if (!isFinite(targetRel) || Math.abs(targetRel) > 20) continue;
+          // horizon, and where in the seasonal cycle the target period falls
+          const row = base.slice();
+          row.push(hh);
+          if (m >= 2) {
+            const ph = 2 * Math.PI * (idx % m) / m;
+            row.push(Math.sin(ph), Math.cos(ph));
+          } else row.push(0, 0);
+          X.push(row);
+          yy.push(targetRel);
+          rowTime.push(t / ys.length);
+        }
+      }
+    }
+    if (X.length < (opts.minRows || 120)) return null;
+
+    /** Assemble the prediction row for one origin and horizon. */
+    const rowFor = function (ys, t, hh, st) {
+      const row = globalFeatures(ys, t, m, st, lags);
+      row.push(hh);
+      const idx = t + hh - 1;
+      if (m >= 2) {
+        const ph = 2 * Math.PI * (idx % m) / m;
+        row.push(Math.sin(ph), Math.cos(ph));
+      } else row.push(0, 0);
+      return row;
+    };
+
+    const model = learner === 'mlp'
+      ? global.MLP.train(X, yy, Object.assign({ hidden: 20, epochs: 160 }, opts.mlp || {}))
+      : global.GBM.train(X, yy, Object.assign({
+        nTrees: 300, learningRate: 0.06, maxDepth: 4,
+        minSamplesLeaf: Math.max(5, Math.round(X.length / 200)),
+        rowTime: rowTime
+      }, opts.gbm || {}));
+    if (!model) return null;
+
+    const tStat = staticsCache[targetIndex] || staticsOf(target);
+    const n = target.length;
+
+    // In-sample one-step fitted values for the target series only.
+    const fitted = new Array(n).fill(null);
+    for (let t = maxLag; t < n; t++) {
+      const level = levelAt(target, t);
+      if (!(Math.abs(level) > 1e-9)) continue;
+      fitted[t] = model.predictRow(rowFor(target, t, 1, tStat)) * level;
+    }
+    for (let i = 0; i < n; i++) if (fitted[i] == null || !isFinite(fitted[i])) fitted[i] = target[i];
+    const resid = target.map((v, i) => v - fitted[i]);
+    const eff = resid.slice(maxLag);
+    const sse = N.sum(eff.map((e) => e * e));
+    const sigma2 = sse / Math.max(1, eff.length - 1);
+    const ic = M.infoCriteria(gaussianLogLik(sse, Math.max(1, eff.length)), Math.min(model.nTrees || 30, 30), Math.max(1, eff.length));
+
+    return Object.assign({
+      name: (learner === 'mlp' ? 'Global neural network (' : 'Global gradient boosting (') + series.length + ' series)',
+      family: 'Global', spec: learner === 'mlp' ? 'NN-global' : 'GBM-global',
+      fitted: fitted, resid: resid, sigma2: sigma2,
+      panelSize: series.length, rows: X.length, trees: model.nTrees || null,
+      learner: learner,
+      describeParams: function () {
+        const core = learner === 'mlp'
+          ? 'two hidden layers of ' + model.hidden + ' units'
+          : model.nTrees + ' trees (early stopped)';
+        return series.length + ' series pooled, ' + X.length + ' training rows, ' +
+          core + ', ' + X[0].length + ' features, direct to h=' + H +
+          (originStride > 1 ? ', every ' + originStride + 'th origin' : '');
+      },
+      forecast: function (h) {
+        // Every horizon is predicted from the same, real origin — nothing the
+        // model produced is ever fed back to it as if it were an observation.
+        const t = target.length;
+        const level = levelAt(target, t);
+        const mean = [], sd = [];
+        for (let i = 0; i < h; i++) {
+          const hh = Math.min(i + 1, H);      // beyond training range, hold the furthest learned horizon
+          let v;
+          if (!(Math.abs(level) > 1e-9)) v = target[t - 1];
+          else {
+            const rel = model.predictRow(rowFor(target, t, hh, tStat));
+            v = isFinite(rel) ? rel * level : target[t - 1];
+          }
+          if (!isFinite(v)) v = target[t - 1];
+          mean.push(v);
+          sd.push(Math.sqrt(sigma2 * Math.min(i + 1, H)));
+        }
+        return analytic(mean, sd);
+      }
+    }, ic);
+  };
+
+  /* =====================================================================
    * Intermittent demand
    * ===================================================================*/
 

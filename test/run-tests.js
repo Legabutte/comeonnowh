@@ -7,6 +7,7 @@ require('../src/js/00-core.js');
 require('../src/js/10-xlsx.js');
 require('../src/js/20-data.js');
 require('../src/js/30-stats.js');
+require('../src/js/35-gbm.js');
 require('../src/js/40-models.js');
 require('../src/js/45-hierarchy.js');
 require('../src/js/50-select.js');
@@ -708,6 +709,128 @@ section('Multiple seasonality');
   ok(DATA.seasonalPeriodsFor({ unit: 'day' }, 800).join(',') === '7,365', 'daily data offers weekly and yearly');
   ok(DATA.seasonalPeriodsFor({ unit: 'day' }, 200).join(',') === '7', 'a short daily history drops the yearly cycle');
   ok(DATA.seasonalPeriodsFor({ unit: 'hour' }, 900).join(',') === '24,168', 'hourly data offers daily and weekly');
+}
+
+/* ------------------------------------------------- global cross-series model */
+section('Gradient boosting and global learning');
+{
+  function stream(seed) {
+    const r = N.rng(seed);
+    return () => { let u = 0, v = 0; while (u === 0) u = r(); while (v === 0) v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); };
+  }
+  // The booster must recover a known non-linear function.
+  {
+    const r = N.rng(202), g = stream(203);
+    const X = [], yv = [];
+    for (let i = 0; i < 1600; i++) {
+      const a = r() * 4 - 2, b = r() * 4 - 2, c = r() < 0.5 ? 0 : 1;
+      const row = [a, b, c];
+      for (let k = 0; k < 4; k++) row.push(r() * 10 - 5);   // pure noise features
+      X.push(row);
+      yv.push(Math.sin(a * 1.6) * 3 + (c ? 2.5 * b : -1.2 * b) + 0.3 * g());
+    }
+    const model = globalThis.GBM.train(X.slice(0, 1300), yv.slice(0, 1300));
+    ok(model, 'GBM trains');
+    const pred = model.predict(X.slice(1300));
+    const act = yv.slice(1300);
+    const rmse = Math.sqrt(N.mean(pred.map((v, i) => (v - act[i]) * (v - act[i]))));
+    const nullRmse = Math.sqrt(N.mean(act.map((v) => (v - N.mean(yv.slice(0, 1300))) ** 2)));
+    ok(rmse < 0.35 * nullRmse, 'GBM recovers a non-linear signal', 'RMSE ' + rmse.toFixed(3) + ' vs null ' + nullRmse.toFixed(3));
+    ok(model.nTrees > 0 && model.nTrees <= 200, 'early stopping keeps the ensemble bounded', String(model.nTrees));
+    const imp = model.featureImportance;
+    const topThree = imp.map((v, i) => [i, v]).sort((a, b) => b[1] - a[1]).slice(0, 3).map((x) => x[0]);
+    ok(topThree.filter((i) => i < 3).length >= 2, 'the real features dominate the importance', topThree.join(','));
+    ok(globalThis.GBM.train([[1], [2]], [1, 2]) === null, 'GBM refuses a sample too small to learn from');
+  }
+
+  // A panel with one shared seasonal shape.
+  const SHAPE = [0.74, 0.79, 0.96, 1.03, 1.11, 1.19, 0.86, 0.71, 1.06, 1.17, 1.32, 1.12];
+  function buildPanel(seed, nSeries, n) {
+    const g = stream(seed), out = [];
+    for (let s = 0; s < nSeries; s++) {
+      const level = 150 + 1800 * Math.abs(g()), amp = 0.6 + 0.8 * Math.abs(g());
+      const y = [];
+      for (let t = 0; t < n; t++) {
+        const seas = 1 + (SHAPE[t % 12] - 1) * amp;
+        y.push(Math.max(1, level * Math.pow(1.004, t) * seas * (1 + 0.07 * g())));
+      }
+      out.push(y);
+    }
+    return out;
+  }
+
+  const panel = buildPanel(909, 24, 48);
+  const gm = MD.fitGlobalGBM(panel, 0, 12, { maxHorizon: 12 });
+  ok(gm, 'the global model fits a panel');
+  if (gm) {
+    ok(gm.panelSize === 24, 'it reports how many series it pooled', String(gm.panelSize));
+    const f = gm.forecast(12);
+    ok(f.mean.every(isFinite), 'global forecasts are finite');
+    ok(f.mean.every((v) => v > 0 && v < 20 * N.max(panel[0])), 'global forecasts stay in a plausible range',
+      N.max(f.mean).toExponential(2) + ' vs history max ' + N.max(panel[0]).toFixed(0));
+    // The shared seasonal shape must come through.
+    const byMonth = [];
+    for (let mo = 0; mo < 12; mo++) { const a = []; for (let i = mo; i < 12; i += 12) a.push(f.mean[i]); byMonth.push(N.mean(a)); }
+    const spread = (N.max(byMonth) - N.min(byMonth)) / N.mean(byMonth);
+    ok(spread > 0.15, 'the pooled seasonal shape reaches the forecast', (100 * spread).toFixed(0) + '%');
+  }
+  // The neural learner is implemented and exercised, but measured worse than the
+  // booster on panels of this size and is not in the default roster. See README.
+  {
+    const nn = MD.fitGlobalGBM(panel, 0, 12, { maxHorizon: 12, learner: 'mlp', mlp: { epochs: 40 } });
+    ok(nn, 'the neural global learner fits');
+    if (nn) {
+      ok(nn.spec === 'NN-global' && nn.learner === 'mlp', 'it identifies itself distinctly', nn.spec);
+      const f = nn.forecast(12);
+      ok(f.mean.every(isFinite), 'neural forecasts are finite');
+      ok(f.mean.every((v) => v > 0 && v < 20 * N.max(panel[0])), 'neural forecasts stay in a plausible range');
+    }
+    const raw = globalThis.MLP.train([[1, 2], [2, 3]], [1, 2]);
+    ok(raw === null, 'the network refuses a sample too small to train on');
+  }
+
+  ok(MD.fitGlobalGBM(buildPanel(4, 2, 48), 0, 12, {}) === null, 'too few series: no global model');
+  ok(MD.fitGlobalGBM(buildPanel(4, 24, 16), 0, 12, {}) === null, 'histories too short: no global model');
+
+  // Regression guard for a bug chain that produced forecasts 10^5 times too large.
+  // A model presenting on the Box-Cox scale must carry a Box-Cox-scale sigma2:
+  // left raw it is fed into the back-transform bias correction as if it were a
+  // log-scale variance, and the forecast explodes.
+  (async function () {
+    const pnl = buildPanel(717, 20, 60);
+    for (let k = 0; k < 4; k++) {
+      const run = await SEL.run(pnl[k], 12, {
+        horizon: 12, transform: 'auto', panel: { series: pnl, targetIndex: k }
+      });
+      const histMax = N.max(pnl[k]), histMin = N.min(pnl[k]);
+      ok(run.forecast.mean.every((v) => isFinite(v) && v > histMin / 20 && v < histMax * 5),
+        'series ' + k + ': the panel-enabled forecast stays plausible',
+        'max ' + N.max(run.forecast.mean).toExponential(2) + ' vs history max ' + histMax.toFixed(0));
+      ok(run.lambda === null || (run.lambda >= 0 && run.lambda <= 2),
+        'series ' + k + ': lambda avoids the negative range where the back-transform has an asymptote',
+        String(run.lambda));
+      const g2 = run.results.find((r) => r.id === 'global_gbm');
+      if (g2 && run.lambda !== null) {
+        ok(g2.model.sigma2 < 10 * N.variance(run.yModel) + 1e-6,
+          'series ' + k + ': the global model reports sigma2 on the modelling scale',
+          g2.model.sigma2.toExponential(2) + ' vs series variance ' + N.variance(run.yModel).toExponential(2));
+      }
+    }
+  })();
+
+  // The plausibility guard itself
+  {
+    const hist = [100, 110, 105, 120, 115];
+    const bands = { mean: [118, 1e9, -1e9, NaN], levels: { 95: { lower: [100, -1e12], upper: [130, 1e12] } } };
+    const res = SEL.enforcePlausible(bands, hist, true);
+    ok(res.clamped >= 5, 'implausible values are caught', String(res.clamped));
+    ok(bands.mean.every(isFinite), 'nothing non-finite survives');
+    ok(N.max(bands.mean) < 1e6 && N.min(bands.mean) >= 0, 'values are pulled into a sane envelope',
+      bands.mean.join(','));
+    const clean = { mean: [118, 121], levels: { 95: { lower: [110, 112], upper: [126, 130] } } };
+    ok(SEL.enforcePlausible(clean, hist, true).clamped === 0, 'a sane forecast is left untouched');
+    ok(clean.mean[0] === 118, 'and its values are unchanged');
+  }
 }
 
 /* --------------------------------------------------------------- metrics */

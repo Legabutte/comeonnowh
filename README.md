@@ -88,7 +88,45 @@ statistic, plus:
 | Regression | linear and quadratic trend with seasonal dummies; dynamic harmonic (Fourier) regression with the number of harmonics chosen by AICc |
 | Decomposition | STL + ETS, STL + ARIMA, and **MSTL + ETS / MSTL + ARIMA** for series carrying two rhythms at once |
 | Intermittent demand | Croston, Syntetos–Boylan approximation, TSB |
+| **Global (cross-series)** | one gradient-boosted tree ensemble trained across **every series in the file at once** — the approach that won M5 |
 | Combination | the five strongest methods, weighted by the variance of their out-of-sample errors and shrunk halfway to equal weighting |
+
+### Cross-series learning
+
+Every other method here sees one series. A global model sees the whole file: a
+seasonal shape or a response to a level shift that shows up in twenty product
+lines is learned twenty times over and applied to the one line where the
+evidence was thin. This is what won the M5 competition, and the app already
+holds the right input — every row of an uploaded table is a related series.
+
+It is off by default and the sidebar says why: it needs at least four series
+and enough history to build lagged features, and it adds ten to twenty seconds
+because it retrains on every validation window. When the file cannot support
+it, the control explains what is missing instead of hiding.
+
+Three implementation choices carry the weight:
+
+- **Targets are relative to a trailing level.** A regression tree predicts a
+  constant within each leaf, so it can never extrapolate past the values it was
+  trained on. Handed raw levels it would saturate the moment a trending series
+  left its training range, and it could transfer nothing between a series
+  measured in millions and one measured in dozens. Dividing by a trailing level
+  makes the target scale-free and roughly stationary, so one model learns the
+  *shape* of behaviour and applies it at any magnitude.
+- **Direct multi-horizon, not recursive.** A row is (series, origin, horizon)
+  and the horizon is itself a feature, so nothing the model produced is ever fed
+  back to it as an observation. Measured against recursive prediction on a
+  60-series panel this took the paired advantage over per-series models from
+  −0.084 (t = −1.6) to −0.142 (t = −3.6).
+- **The lag set adapts to the history.** Demanding a two-cycle lag on three
+  years of monthly data leaves almost no usable rows, and the model then learns
+  from a handful of feature-poor examples. Before this was fixed the global model
+  measured *worse* than per-series methods (+0.75 MASE, t = +6.0); after, it
+  measured better in every configuration tested.
+
+It competes in the same ranking as everything else and only wins when it earns
+it. On the bundled 40-line panel sample it takes the largest single weight in
+the winning combination.
 
 ### Multiple seasonality
 
@@ -177,7 +215,7 @@ copy-to-clipboard fallback, so export is never a dead button.
 ## Development
 
 ```
-node test/run-tests.js   # 265 checks over the numerical core
+node test/run-tests.js   # 299 checks over the numerical core
 node test/backtest.js    # accuracy against held-out data (REPS=32 for a tighter estimate)
 node build.js            # rebuild dist/forecast-studio.html from src/
 ```
@@ -192,17 +230,43 @@ a near-random-walk price index and a slow linear trend — at 16 replications ea
 
 | | MASE |
 |---|---|
-| **Forecast Studio** | **1.130** |
+| **Forecast Studio** | **1.135** |
 | seasonal naïve benchmark | 1.627 |
 
-31% better than the benchmark. Paired per replication, it is significantly
-better than auto-ARIMA alone (−0.227 ± 0.055, t = −4.2) and ahead of always
-using the best AICc-selected ETS (−0.043 ± 0.036) — which is the point of a
+30% better than the benchmark. Paired per replication, it is significantly
+better than auto-ARIMA alone (−0.222 ± 0.054, t = −4.1) and ahead of always
+using the best AICc-selected ETS (−0.037 ± 0.035) — which is the point of a
 selection layer: match or beat the best single method without knowing in advance
 which one it will be.
 
-Interval coverage across the same runs: **82.1% for the nominal 80% band, 94.3%
+Interval coverage across the same runs: **80.9% for the nominal 80% band, 93.2%
 for the nominal 95% band.** Before calibration these were 77.1% and 91.3%.
+
+### Why there is no neural model in the roster
+
+M4 was won by a neural method, so one was built: a two-hidden-layer network
+trained by Adam on exactly the same feature rows the booster uses, so the two
+could be compared like for like. It is in `src/js/35-gbm.js` and covered by
+tests.
+
+It is not in the default roster, because it was measured and it lost:
+
+| panel | per-series best | global GBM | global NN |
+|---|---|---|---|
+| 20 series × 48 | 1.071 | **0.877** | 1.101 |
+| 40 series × 48 | 1.071 | **0.876** | 1.082 |
+| 40 series × 72 | 0.870 | **0.817** | 1.579 |
+
+Raising the row budget until both were slow enough to be impractical, the
+network won one configuration (40 series) and lost the two larger ones, at two
+to three times the runtime. That is not a reliable gain, and shipping it as a
+default would trade measured accuracy for the appearance of sophistication.
+
+The reason is not that the architecture is wrong, it is the data. M4's neural
+winner trained across roughly a hundred thousand series; a spreadsheet holds
+tens or hundreds. Gradient boosting is simply the better estimator at this
+sample size, which is also why M5 — a competition on real retail panels rather
+than a hundred thousand assorted series — went the way it did.
 
 ### What was measured and rejected
 
@@ -222,8 +286,10 @@ them into the single distributable file. Both behave identically.
 src/js/00-core.js      numerics: distributions, linear algebra, optimiser
 src/js/10-xlsx.js      DEFLATE, ZIP and SpreadsheetML reader
 src/js/20-data.js      parsing, layout detection, period/frequency inference
-src/js/30-stats.js     tests, loess, STL, outliers, demand classification
-src/js/40-models.js    every forecasting method
+src/js/30-stats.js     tests, loess, STL/MSTL, outliers, period detection
+src/js/35-gbm.js       gradient-boosted trees and a small neural regressor
+src/js/40-models.js    every forecasting method, including the global learner
+src/js/45-hierarchy.js hierarchy detection and MinT reconciliation
 src/js/50-select.js    metrics, cross-validation, ranking, combination
 src/js/60-insights.js  the written analysis and residual verdicts
 src/js/70-charts.js    SVG chart engine
@@ -264,15 +330,18 @@ versus stationary processes.
   observations it will find 6 rather than 12, because a period of 12 leaves too
   few observations per phase to estimate. Set the period manually when you know
   it — the control is right there in the sidebar.
-- **This is a univariate tool, and that is its real ceiling.** The frontier of
-  forecasting accuracy on large panels belongs to global models that learn
-  across many related series at once — gradient-boosted trees of the kind that
-  won M5, and neural architectures of the kind that won M4. They need a panel of
-  related histories and a training step, neither of which fits a single-file
-  browser tool that forecasts the series in front of it. Within univariate
-  statistical forecasting the roster here is at the frontier; against a
-  well-tuned global model on a large panel it is not, and no amount of work
-  inside this architecture would change that.
+- Cross-series learning needs a real panel. With four to ten series there is
+  very little to pool and the global model rarely wins; with dozens it regularly
+  does. It is disabled, with an explanation, when the file cannot support it.
+- Box-Cox λ is restricted to [0, 2]. A negative λ puts an asymptote in the
+  back-transform — the inverse is (λ·v + 1)^(1/λ), which runs to infinity as v
+  approaches −1/λ — and a forecast drifting near it returns an astronomical
+  number rather than a wrong one. The restriction keeps the log and every power
+  transform business data needs while removing the failure mode.
+- A final plausibility guard rejects any forecast more than twenty historical
+  ranges beyond the observed data. Nothing correct is ever near that bound; it
+  exists so a numerical failure in any model surfaces as a clamped value rather
+  than as a confident absurdity.
 - TBATS is not implemented. MSTL covers most of what it is used for; the gap is
   non-integer seasonal periods.
 - Long daily histories are the slow case: about 11 seconds for 1000 observations

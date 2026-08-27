@@ -14,7 +14,7 @@ const OUT = path.join(OUT_DIR, 'forecast-studio.html');
 const OUT_ARTIFACT = path.join(OUT_DIR, 'forecast-studio.artifact.html');
 
 const JS_FILES = [
-  '00-core.js', '10-xlsx.js', '20-data.js', '30-stats.js',
+  '00-core.js', '10-xlsx.js', '20-data.js', '30-stats.js', '35-gbm.js',
   '40-models.js', '45-hierarchy.js', '50-select.js', '60-insights.js', '70-charts.js', '80-app.js'
 ];
 
