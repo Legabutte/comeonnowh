@@ -64,13 +64,26 @@ console.log('  ' + 'ORACLE'.padEnd(12) + oracle.toFixed(4) + '   (perfect per-se
 /* ---------------------------------------------------------------- train */
 
 const t0 = Date.now();
-const model = BO.trainSoftmax(X, L, {
+// Defaults are the point chosen on the accuracy-against-size frontier: on the
+// full corpus, depth 3 at lr 0.25 reaches 0.9007 in 591 KB, against 0.8996 in
+// 1.27 MB for twice the trees and 0.9012 in 3.3 MB for depth 6. Deeper trees
+// do not help — the target is noisy enough that they memorise rather than
+// generalise — so the extra megabytes buy a difference well inside the noise.
+const HYPER = {
   nRounds: +(process.env.ROUNDS || 400),
-  learningRate: +(process.env.LR || 0.06),
-  maxDepth: +(process.env.DEPTH || 6),
-  minSamplesLeaf: +(process.env.MINLEAF || 25),
-  nBins: +(process.env.BINS || 64),
-  leafPrecision: +(process.env.PRECISION || 10000),
+  learningRate: +(process.env.LR || 0.25),
+  maxDepth: +(process.env.DEPTH || 3),
+  minSamplesLeaf: +(process.env.MINLEAF || 40),
+  nBins: +(process.env.BINS || 32),
+  leafPrecision: +(process.env.PRECISION || 1000)
+};
+const model = BO.trainSoftmax(X, L, {
+  nRounds: HYPER.nRounds,
+  learningRate: HYPER.learningRate,
+  maxDepth: HYPER.maxDepth,
+  minSamplesLeaf: HYPER.minSamplesLeaf,
+  nBins: HYPER.nBins,
+  leafPrecision: HYPER.leafPrecision,
   l2: 1.0,
   featureFraction: 0.8,
   rowFraction: 0.8,
@@ -114,7 +127,8 @@ const payload = {
     corpus: 'M4', date: new Date().toISOString().slice(0, 10),
     bestSingle: { method: roster[bestIdx], owa: +meanLoss[bestIdx].toFixed(4) },
     equalWeights: +equal.toFixed(4),
-    oracle: +oracle.toFixed(4)
+    oracle: +oracle.toFixed(4),
+    hyper: HYPER
   }
 };
 

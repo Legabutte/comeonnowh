@@ -932,9 +932,20 @@ section('End-to-end pipeline');
     ok(Math.abs(run.forecast.mean[5] - truth) / truth < 0.30,
       'exponential extrapolation is within 30% at h=6', 'got ' + run.forecast.mean[5].toFixed(0) + ' vs ' + truth.toFixed(0));
 
+    // The transform is a property of the fallback path only. A run the
+    // meta-learner drives is untransformed by design — it was trained on
+    // untransformed series — so both behaviours are pinned here, or a
+    // regression in either would hide behind the other.
+    if (FF.available()) {
+      ok(run.lambda === null, 'a meta-learner run is untransformed', 'lambda=' + run.lambda);
+      ok(run.winner.id === 'fforma', 'the meta-learner drives a series long enough for it', run.winner.id);
+    }
+    const local = await SEL.run(y, 1, { horizon: 6, transform: 'auto', noFforma: true });
+    ok(local.lambda !== null, 'without the meta-learner the automatic transform engages on exponential data',
+      'lambda=' + local.lambda);
+
     // Accuracy is reported on the original scale, never the transformed one.
-    ok(run.lambda !== null, 'the automatic transform engaged on exponential data', 'lambda=' + run.lambda);
-    const w = run.winner;
+    const w = local.winner;
     ok(w.inSample && w.inSample.rmse > 1,
       'in-sample RMSE is on the original scale, not the log scale', w.inSample ? String(w.inSample.rmse) : 'none');
     ok(!w.cv || (w.cv.mape == null || w.cv.mape > 0.5),
