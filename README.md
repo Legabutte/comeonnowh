@@ -170,6 +170,66 @@ Unweighted reconciliation makes accuracy *worse*, because it treats a reliable
 group forecast and a noisy segment forecast as equally informative. MinT is the
 default here for that reason.
 
+### The meta-learner
+
+The forecast does not come from testing methods on your series and keeping the
+winner. On a few dozen observations that test is close to a coin flip — measured
+on real M4 data it was where the accuracy was being lost — so the decision is
+made somewhere with enough data to make it: **across tens of thousands of other
+series**.
+
+This is **FFORMA** (Feature-based FORecast Model Averaging), the approach that
+placed second in the M4 competition, implemented here end to end:
+
+1. **Describe the shape.** 45 features are extracted from the series
+   (`src/js/32-features.js`): trend and seasonal strength from an STL
+   decomposition, spectral entropy, autocorrelation at several lags and on
+   first, second and seasonal differences, unit-root statistics, Hurst
+   exponent, nonlinearity, ARCH effects, stability and lumpiness over tiles,
+   the fitted smoothing parameters, and seasonal phase. Every one is scale
+   free — the same series in units and in millions produces an identical
+   vector, and there is a test that says so.
+
+2. **Ask a model trained across a corpus.** A gradient booster
+   (`src/js/36-boost.js`) maps that vector to a weight vector over nine base
+   methods. It is a Newton booster with a custom objective, because FFORMA's
+   objective is not "predict each method's error" — it is: emit weights
+   `w(x) = softmax(z(x))` and minimise the loss the resulting *combination*
+   actually incurs,
+
+   ```
+   G(x) = Σ w_k(x) · L_k(x)          dG/dz_k = w_k · (L_k − G)
+   ```
+
+   The gradient reads as plainly as it looks: push weight towards any method
+   beating the current blend, away from any that is not, in proportion to the
+   weight it already holds. The model is trained on the quantity it is judged
+   on rather than on a proxy for it.
+
+3. **Combine.** The weights are floored and renormalised, so every method keeps
+   a small share. A combination that has quietly collapsed into a selection is
+   the failure this exists to prevent.
+
+The weights ship inside the app as a generated file. There is no fetch, no API
+and no training at forecast time — the page stays one self-contained download.
+The corpus is the M4 competition's; **your data is never used to train
+anything**, and the meta-learner has never seen it.
+
+The page shows the blend it chose for your series, and every base method is
+still scored on your own held-out windows, so you can see whether the
+meta-learner was right this time and override it if it was not.
+
+Training is reproducible from the repository:
+
+```
+sh train/build-all.sh        # fit the roster on ~24k M4 series, record what each scored
+node train/train-fforma.js   # train the booster, emit src/js/38-fforma-model.js
+```
+
+Series used for training are recorded by id, and `test/m4-benchmark.js` excludes
+every one of them — it refuses to run rather than quietly score the model on its
+own training data.
+
 ### How the forecast is chosen
 
 By **rolling-origin cross-validation**, not by in-sample fit. Each method is
@@ -181,21 +241,33 @@ method lands within 1.5% of the leader, the simpler one is preferred: a
 difference that small is noise. When the history is too short for
 cross-validation, ranking falls back to AICc and the page says so.
 
-**The ranking's job is to assemble the pool, not to name the answer.** The
-forecast is a **combination** of the leaders, because measured against real M4
-data the act of picking one is where the accuracy was being lost: on a few dozen
-observations, validation scores that differ by a few percent cannot be told
-apart, and the mistakes are asymmetric — the method that wins the validation
-windows is usually the one extrapolating the strongest trend, and when that
-trend fails to materialise the loss is large. Details and numbers under
+**The ranking's job is to report, not to name the answer.** Where the series is
+long enough, the forecast comes from [the meta-learner](#the-meta-learner);
+where it is not, or where a trained model is unavailable, the fallback is a
+**trimmed combination** of the local leaders — highest and lowest dropped at
+each step, so no single runaway member can carry the result, with a robust
+anchor forced into the pool alongside the cross-validation leaders. Only when
+neither combination can be formed does a single method become the answer.
+
+That ordering is measured, not assumed. Picking one method by cross-validation
+was where the accuracy was being lost: on a few dozen observations, validation
+scores that differ by a few percent cannot be told apart, and the mistakes are
+asymmetric — the method that wins the validation windows is usually the one
+extrapolating the strongest trend, and when that trend fails to materialise the
+loss is large. Details and numbers under
 [How combination-over-selection was arrived at](#how-combination-over-selection-was-arrived-at).
 
-Members are aggregated by a **trimmed mean** — highest and lowest dropped at each
-step — so no single runaway member can carry the result, and a robust anchor is
-forced into the pool alongside the CV leaders. The best individual method is
-still identified and named on the page, and can be selected from the forecast
-tab. Intermittent demand is the one exception, where a single Croston-family
-model is used rather than a combination.
+The best individual method is still identified and named on the page, and any
+method can be selected from the forecast tab. Intermittent demand is the one
+exception, where a single Croston-family model is used rather than a
+combination: those methods forecast a rate rather than a level, and averaging
+one with methods that read the zeros as observations is a category error.
+
+A Box–Cox transform is applied only on the fallback path. The meta-learner was
+trained on untransformed series, and a transform changes the shape its features
+describe, so a run it drives is untransformed throughout — training and
+inference stay identical rather than nearly so. On real M4 data the transform
+was worth 0.005 MASE, inside its own noise, so this costs nothing measurable.
 
 **Prediction intervals** start from simulation for exponential smoothing
 (bootstrapping the fitted innovations), ψ-weights for ARIMA, the regression

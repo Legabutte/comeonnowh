@@ -226,6 +226,17 @@
       });
     }
 
+    /* -- the meta-learned combination ---------------------------------- */
+    // Registered as an ordinary candidate rather than bolted on beside them:
+    // it refits from scratch on every cross-validation window, so its reported
+    // out-of-sample score is produced exactly the way every other method's is
+    // and its intervals go through the same conformal calibration.
+    if (context && context.useFforma && global.FFORMA && global.FFORMA.available()) {
+      add('fforma', 'Meta-learner', function (ty, tm) {
+        return global.FFORMA.fitCombination(ty, tm);
+      });
+    }
+
     /* -- intermittent demand ------------------------------------------- */
     const pattern = ST.demandPattern(y);
     if (pattern.intermittent) {
@@ -607,6 +618,12 @@
     const progress = opts.progress || function () {};
     const n = yRaw.length;
 
+    /* --- the meta-learner, if one is trained and this series suits it -- */
+    const FF = global.FFORMA;
+    const minFforma = Math.max(2 * (m >= 2 ? m : 1) + 4, 12);
+    const useFforma = !!(FF && FF.available() && !opts.noFforma && yRaw.length >= minFforma &&
+      !ST.demandPattern(yRaw).intermittent);
+
     /* --- optional variance-stabilising transform --------------------- */
     let lambda = null;
     let y = yRaw.slice();
@@ -625,6 +642,15 @@
     // [0, 2] removes the asymptote entirely while keeping the log and every
     // power transform that business data actually needs.
     if (lambda !== null) lambda = N.clamp(lambda, 0, 2);
+    // The meta-learner was trained on untransformed series: its weights say
+    // which method suits *this shape*, and a Box-Cox transform changes the
+    // shape. Fitting the roster to a transformed series would make its members
+    // different methods from the ones whose scores trained the weights, so the
+    // transform is dropped for the whole run rather than applied to some
+    // candidates and not others. It costs nothing measurable — on real M4 data
+    // the transform was worth 0.005 MASE, inside its own noise — and it keeps
+    // training and inference honestly identical.
+    if (useFforma) lambda = null;
     if (lambda !== null && N.min(yRaw) > 0) y = ST.boxCox(yRaw, lambda);
     else lambda = null;
 
@@ -676,7 +702,7 @@
     const plan = SEL.cvPlan(n, m, horizon, { maxFolds: opts.maxFolds, periods: opts.periods });
     const registry = SEL.buildRegistry(y, m, {
       etsSpec: etsSpec, arimaOrder: arimaOrder, periods: opts.periods, panel: panelForModel,
-      horizon: Math.max(horizon, plan ? plan.h : horizon)
+      horizon: Math.max(horizon, plan ? plan.h : horizon), useFforma: useFforma
     });
 
     /* --- evaluate every candidate ------------------------------------ */
@@ -881,7 +907,7 @@
       croston: 3, sba: 3, tsb: 4,
       hw_add: 5, hw_add_damped: 6, hw_mult: 6, hw_mult_damped: 7, theta_classic: 3, bagged_ets: 7,
       fourier: 5, ets_auto: 6, arima_auto: 7, stl_ets: 7, stl_arima: 8,
-      mstl_ets: 8, mstl_arima: 9, global_gbm: 9, ensemble: 9
+      mstl_ets: 8, mstl_arima: 9, global_gbm: 9, ensemble: 9, fforma: 9
     };
     let winner = rank[0];
     if (usedCV && winner.cv) {
@@ -893,7 +919,12 @@
         }
       });
     }
-    let bestSingle = winner;
+    // "Best individual method" means exactly that: the combinations are not
+    // candidates for it, or the page would offer the reader a combination as
+    // the alternative to a combination.
+    const singles = rank.filter((r) => r.id !== 'fforma' && r.id !== 'ensemble');
+    let bestSingle = singles.length ? singles[0] : winner;
+    if (winner.id !== 'fforma' && winner.id !== 'ensemble') bestSingle = winner;
 
     /* Combination beats selection. On 700 real M4 series, picking the single
        best method by cross-validation lost to combining on every sample tested:
@@ -907,7 +938,25 @@
        structurally different one (Croston and its relatives forecast a rate,
        not a level), and averaging it with methods that model the zeros as
        observations is not a combination of opinions but a category error. */
-    if (ensemble && !ST.demandPattern(yRaw).intermittent) winner = ensemble;
+    const fformaResult = results.find((r) => r.id === 'fforma');
+    const intermittent = ST.demandPattern(yRaw).intermittent;
+
+    /* The meta-learner is the answer when it is available.
+
+       It is not chosen because it scored best on this series' own validation
+       windows — that is precisely the decision this replaced, and on forty
+       observations it is close to a coin flip. It is chosen because it was
+       fitted across tens of thousands of other series, where the question
+       "which method suits a series shaped like this one" has enough data
+       behind it to be answered. Its cross-validation score is still computed
+       and shown, so the page can be honest when it did badly here.
+
+       Below it, a trimmed combination of the local leaders; below that, the
+       single best method. Intermittent demand skips both combinations: Croston
+       and its relatives forecast a rate rather than a level, and averaging one
+       with methods that read the zeros as observations is a category error. */
+    if (fformaResult && !intermittent) winner = fformaResult;
+    else if (ensemble && !intermittent) winner = ensemble;
 
     /* --- final forecast from the winner ------------------------------- */
     const rawFc = winner.model.forecast(horizon, true);

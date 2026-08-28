@@ -7,12 +7,17 @@ require('../src/js/00-core.js');
 require('../src/js/10-xlsx.js');
 require('../src/js/20-data.js');
 require('../src/js/30-stats.js');
+require('../src/js/32-features.js');
 require('../src/js/35-gbm.js');
+require('../src/js/36-boost.js');
 require('../src/js/40-models.js');
+require('../src/js/37-fforma.js');
+require('../src/js/38-fforma-model.js');
 require('../src/js/45-hierarchy.js');
 require('../src/js/50-select.js');
 require('../src/js/60-insights.js');
 
+const FE = globalThis.FEATURES, BO = globalThis.BOOST, FF = globalThis.FFORMA;
 const N = globalThis.NUM, ST = globalThis.STATS, MD = globalThis.MODELS,
   SEL = globalThis.SELECT, DATA = globalThis.DATA, INS = globalThis.INSIGHTS,
   HIER = globalThis.HIER;
@@ -1015,6 +1020,138 @@ section('End-to-end pipeline');
     ok(report.findings.some((f) => /season/i.test(f.title + f.body)), 'seasonality is reported');
     ok(report.findings.some((f) => /trend|growth/i.test(f.title + f.body)), 'trend is reported');
     ok(report.quality && typeof report.quality.score === 'number', 'data quality score computed');
+  }
+
+
+  /* ============================================================ features */
+  section('Time-series features');
+  {
+    const mkTrendSeason = (n, m, amp) => {
+      const rnd = N.rng(11), y = [];
+      for (let i = 0; i < n; i++) y.push(100 + 1.5 * i + amp * Math.sin((2 * Math.PI * i) / m) + rnd() * 3);
+      return y;
+    };
+    const seasonal = mkTrendSeason(80, 4, 20);
+    const f = FE.extract(seasonal, 4);
+    ok(f.length === FE.FEATURES.length, 'feature vector has the declared length', String(f.length));
+    ok(f.every(isFinite), 'every feature is finite');
+
+    // Scale invariance is the whole point: a series in units and the same
+    // series in millions must land in the same place.
+    const scaled = seasonal.map((v) => v * 1e6);
+    const g = FE.extract(scaled, 4);
+    let maxDiff = 0;
+    for (let i = 0; i < f.length; i++) maxDiff = Math.max(maxDiff, Math.abs(f[i] - g[i]));
+    ok(maxDiff < 1e-6, 'features are invariant to the units of the series', 'max diff ' + maxDiff.toExponential(2));
+
+    const iT = FE.FEATURES.indexOf('trend_strength');
+    const iS = FE.FEATURES.indexOf('seasonal_strength');
+    const iE = FE.FEATURES.indexOf('entropy');
+    ok(f[iT] > 0.8, 'a strong trend scores high trend strength', f[iT].toFixed(3));
+    ok(f[iS] > 0.6, 'a strong seasonal scores high seasonal strength', f[iS].toFixed(3));
+
+    const rnd2 = N.rng(5), noise = [];
+    for (let i = 0; i < 80; i++) noise.push(rnd2() * 2 - 1);
+    const fn = FE.extract(noise, 4);
+    ok(fn[iE] > f[iE], 'white noise has higher spectral entropy than a seasonal trend',
+      fn[iE].toFixed(3) + ' vs ' + f[iE].toFixed(3));
+    ok(fn[iT] < 0.6, 'white noise does not report a strong trend', fn[iT].toFixed(3));
+
+    // Degenerate inputs must produce a vector, never a crash or a NaN.
+    [N.rep(42, 30), N.rep(0, 30), [1, 2, 3], [-5, -3, -9, -1, -7, -2, -8, -4, -6, -3, -5, -7, -2, -9],
+     [0, 0, 5, 0, 0, 0, 9, 0, 0, 0, 0, 3, 0, 0, 0, 7]].forEach(function (y, i) {
+      const v = FE.extract(y, 4);
+      ok(v.length === FE.FEATURES.length && v.every(isFinite),
+        'degenerate series ' + i + ' still yields a finite feature vector');
+    });
+  }
+
+  /* ================================================ meta-learning booster */
+  section('Meta-learning booster');
+  {
+    // Method 0 should win on the left, method 1 on the right, method 2 never.
+    const rnd = N.rng(7), X = [], L = [];
+    for (let i = 0; i < 2500; i++) {
+      const x0 = rnd() * 2 - 1;
+      X.push([x0, rnd(), rnd()]);
+      L.push(x0 < 0 ? [0.5 + 0.1 * rnd(), 1.5, 2.0] : [1.5, 0.5 + 0.1 * rnd(), 2.0]);
+    }
+    const model = BO.trainSoftmax(X, L, { nRounds: 80, valFraction: 0.2, seed: 3 });
+    const wNeg = model.predict([-0.7, 0.5, 0.5]);
+    const wPos = model.predict([0.7, 0.5, 0.5]);
+    ok(Math.abs(N.sum(wNeg) - 1) < 1e-9, 'predicted weights sum to one', N.sum(wNeg).toFixed(9));
+    ok(wNeg.every((v) => v >= 0), 'predicted weights are non-negative');
+    ok(wNeg[0] > 0.7, 'the booster learns the conditional rule on the left', wNeg[0].toFixed(3));
+    ok(wPos[1] > 0.7, 'the booster learns the conditional rule on the right', wPos[1].toFixed(3));
+    ok(wNeg[2] < 0.1 && wPos[2] < 0.1, 'a method that never wins is suppressed',
+      Math.max(wNeg[2], wPos[2]).toFixed(3));
+
+    // The shipped model is JSON, so a round trip must be exact.
+    const revived = BO.predictor(JSON.parse(JSON.stringify({
+      K: model.K, edges: model.edges, base: model.base,
+      learningRate: model.learningRate, trees: model.trees
+    })));
+    const a = model.predict([0.2, 0.4, 0.6]), b = revived([0.2, 0.4, 0.6]);
+    let same = true;
+    for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 1e-12) same = false;
+    ok(same, 'a serialised model predicts identically to the trained one');
+
+    // The objective it optimises must actually beat a fixed equal weighting.
+    let combo = 0, eq = 0;
+    for (let i = 0; i < X.length; i++) {
+      const w = model.predict(X[i]);
+      for (let k = 0; k < 3; k++) { combo += w[k] * L[i][k]; eq += L[i][k] / 3; }
+    }
+    ok(combo < eq, 'the learned combination beats equal weights on its own objective',
+      (combo / X.length).toFixed(3) + ' vs ' + (eq / X.length).toFixed(3));
+  }
+
+  /* ========================================================= FFORMA layer */
+  section('Meta-learned combination');
+  {
+    const rnd = N.rng(19), y = [];
+    for (let i = 0; i < 72; i++) y.push(200 + 3 * i + 30 * Math.sin((2 * Math.PI * i) / 12) + rnd() * 8);
+
+    const fits = FF.fitRoster(y, 12);
+    ok(fits.length === FF.ROSTER.length, 'the roster fits one model per declared member');
+    ok(fits.filter(Boolean).length >= FF.ROSTER.length - 1, 'almost every roster member fits a clean series',
+      fits.filter(Boolean).length + '/' + FF.ROSTER.length);
+
+    const fcs = FF.rosterForecasts(fits, y, 12, 6);
+    ok(fcs.length === FF.ROSTER.length, 'one forecast per roster member');
+    ok(fcs.every((f) => f.length === 6 && f.every(isFinite)), 'every roster forecast is finite and complete');
+
+    // A hole in the roster must be filled, not dropped: the trained weights
+    // assume every position carries a forecast.
+    const holed = fits.slice(); holed[3] = null;
+    const holedFcs = FF.rosterForecasts(holed, y, 12, 6);
+    ok(holedFcs[3].every((v) => v === y[y.length - 1]),
+      'a missing roster member falls back to the naive forecast rather than vanishing');
+
+    ok(FF.load({ kind: 'fforma-softmax', K: 2, nFeat: 3 }) === false,
+      'a model whose shape disagrees with the roster is refused');
+
+    if (FF.available()) {
+      const w = FF.weights(y, 12);
+      ok(w && w.length === FF.ROSTER.length, 'weights are produced for every roster member');
+      ok(Math.abs(N.sum(w) - 1) < 1e-9, 'weights sum to one', N.sum(w).toFixed(9));
+      ok(w.every((v) => v >= 0.005), 'every weight clears the floor, so the answer stays an average',
+        Math.min.apply(null, w).toFixed(4));
+
+      const model = FF.fitCombination(y, 12);
+      ok(model && model.fitted.length === y.length, 'the combination fits the whole series');
+      ok(model.fitted.every(isFinite) && model.resid.every(isFinite), 'fitted values and residuals are finite');
+      ok(model.sigma2 > 0 && isFinite(model.sigma2), 'the combination reports a positive residual variance');
+      const fc = model.forecast(6);
+      ok(fc.mean.length === 6 && fc.mean.every(isFinite), 'the combination forecasts finite values');
+      ok(fc.sd.every((v) => v > 0 && isFinite(v)), 'combination intervals are positive and finite');
+      ok(fc.sd[5] >= fc.sd[0], 'combination intervals widen with the horizon');
+      ok(typeof model.describeParams() === 'string' && model.describeParams().length > 0,
+        'the combination can describe its own weights');
+      ok(FF.fitCombination([1, 2, 3, 4], 12) === null, 'a series too short for the meta-learner is refused');
+    } else {
+      ok(true, 'no trained meta-learner in this build — the local combination is used instead');
+    }
   }
 
   /* -------------------------------------------------------------- summary */

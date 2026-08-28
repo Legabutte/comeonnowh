@@ -13,9 +13,13 @@ const OUT = path.join(OUT_DIR, 'forecast-studio.html');
 // variant carries only the page content.
 const OUT_ARTIFACT = path.join(OUT_DIR, 'forecast-studio.artifact.html');
 
+// Load order is a dependency order: the feature extractor and the booster must
+// exist before the meta-learner defines itself, and the trained weights must
+// load last of all, since installing them calls into it.
 const JS_FILES = [
-  '00-core.js', '10-xlsx.js', '20-data.js', '30-stats.js', '35-gbm.js',
-  '40-models.js', '45-hierarchy.js', '50-select.js', '60-insights.js', '70-charts.js', '80-app.js'
+  '00-core.js', '10-xlsx.js', '20-data.js', '30-stats.js', '32-features.js',
+  '35-gbm.js', '36-boost.js', '40-models.js', '37-fforma.js', '38-fforma-model.js',
+  '45-hierarchy.js', '50-select.js', '60-insights.js', '70-charts.js', '80-app.js'
 ];
 
 let html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8');

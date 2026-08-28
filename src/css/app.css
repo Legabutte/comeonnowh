@@ -645,3 +645,49 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
   .main { padding: 0; }
   .card { break-inside: avoid; box-shadow: none; }
 }
+
+/* ---- meta-learner weight bars -------------------------------------------
+   The combination the meta-learner chose, shown as shares rather than as a
+   list of numbers: the point a reader needs is which method dominates and by
+   how much, which a bar answers at a glance and a table does not. */
+.weights {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 14px 0 4px;
+}
+.weight-row {
+  display: grid;
+  grid-template-columns: minmax(0, 13em) 1fr 3em;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+.weight-label {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.weight-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+.weight-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+  background: var(--accent);
+}
+.weight-value {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.narrative--tight { margin-top: 8px; }
+
+@media (max-width: 560px) {
+  .weight-row { grid-template-columns: minmax(0, 8.5em) 1fr 2.6em; font-size: 12px; }
+}

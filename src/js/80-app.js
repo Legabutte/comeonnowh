@@ -354,6 +354,49 @@
     render();
   }
 
+  /**
+   * How the meta-learner reached its answer, in the language of the page
+   * rather than of the paper: which methods it leaned on for this series, and
+   * why that decision did not come from this series' own validation windows.
+   */
+  function metaLearnerNarrative(run) {
+    const FF = window.FFORMA;
+    if (!FF || !FF.available()) return '';
+    const info = FF.info() || {};
+    const w = run.winner.model.weights || [];
+    const named = FF.ROSTER.map(function (r, k) { return { label: r.label, w: w[k] || 0 }; })
+      .sort(function (a, b) { return b.w - a.w; });
+    const top = named.filter(function (r) { return r.w >= 0.02; }).slice(0, 5);
+    const trained = info.trainedOn || {};
+
+    let h = '<p class="narrative">The forecast comes from a <strong>meta-learner</strong>. Rather than testing ' +
+      'methods on this series and picking the winner — which on a history this length is close to a coin flip, ' +
+      'and is what this replaced — it reads the <em>shape</em> of the series as ' +
+      (info.nFeat || 0) + ' features (how much trend it carries, how strong and stable its seasonality is, ' +
+      'how close to unforecastable noise it is) and applies what ' +
+      (trained.rows ? '<strong>' + fmtInt(trained.rows) + '</strong> other real series' : 'a large corpus of real series') +
+      ' already taught it about which methods suit a series that looks like this one. It was trained on the ' +
+      'M4 competition corpus, and never on your data.</p>';
+
+    h += '<div class="weights">' + top.map(function (r) {
+      return '<div class="weight-row"><div class="weight-label">' + esc(r.label) + '</div>' +
+        '<div class="weight-bar"><span style="width:' + (100 * r.w).toFixed(1) + '%"></span></div>' +
+        '<div class="weight-value">' + Math.round(100 * r.w) + '%</div></div>';
+    }).join('') + '</div>';
+
+    h += '<p class="narrative narrative--tight">Those are the weights it chose for <em>this</em> series; a ' +
+      'different shape gets a different blend. Every method in the roster keeps a small share — a combination ' +
+      'that has quietly collapsed into a selection is the failure this exists to avoid. The methods below are ' +
+      'still scored on your own held-out windows, so you can see whether the meta-learner was right here, and ' +
+      'you can override it from the forecast tab.</p>';
+    return h;
+  }
+
+  /** Thousands separators, for counts quoted in prose. */
+  function fmtInt(v) {
+    return String(Math.round(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
   /** The result object currently being displayed (winner, or a user override). */
   function activeResult() {
     if (!state.run) return null;
@@ -1389,6 +1432,7 @@
       (run.arimaSearch.best ? ' The ARIMA order was found by stepwise search over ' + run.arimaSearch.considered +
         ' candidate specifications; ' + run.etsSearch.considered + ' exponential smoothing forms were compared by AICc.' : '') +
       '</p>' +
+      (run.winner.id === 'fforma' ? metaLearnerNarrative(run) : '') +
       (run.winner.id === 'ensemble' && run.bestSingle && run.bestSingle.id !== 'ensemble'
         ? '<p class="narrative">The forecast is a <strong>combination</strong>, not the single best-scoring method. ' +
           'On a few dozen observations the validation scores of the leading methods differ by less than the noise in ' +
