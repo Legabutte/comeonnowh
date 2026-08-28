@@ -162,6 +162,52 @@
   }
   BO.predictTree = predictTree;
 
+  /* --------------------------------------------------- compact encoding */
+
+  /*
+   * The trained model ships inside the app, so its JSON size is a real cost.
+   * In the working form every node carries five numbers, but a leaf never uses
+   * `b`, `l` or `r` and an internal node never uses `v` — around 40% of the
+   * bytes are zeroes standing in for fields that do not apply.
+   *
+   * The stored form keeps only what each node type needs: `f` marks leaves
+   * with -1, `s` holds (bin, left, right) for the internal nodes in index
+   * order, and `v` holds the leaf values in index order. Reading `f` in order
+   * says which list the next entry comes from, so the working form is
+   * recovered exactly. It is expanded once when the model loads, never during
+   * a forecast.
+   */
+  function packTree(tree) {
+    if (!tree) return null;
+    const f = tree.f, out = { f: f, s: [], v: [] };
+    for (let i = 0; i < f.length; i++) {
+      if (f[i] === -1) out.v.push(tree.v[i]);
+      else out.s.push(tree.b[i], tree.l[i], tree.r[i]);
+    }
+    return out;
+  }
+
+  function unpackTree(tree) {
+    if (!tree) return null;
+    if (tree.b) return tree;                       // already in working form
+    const f = tree.f, n = f.length;
+    const b = new Array(n), l = new Array(n), r = new Array(n), v = new Array(n);
+    let si = 0, vi = 0;
+    for (let i = 0; i < n; i++) {
+      if (f[i] === -1) { b[i] = 0; l[i] = 0; r[i] = 0; v[i] = tree.v[vi++]; }
+      else { b[i] = tree.s[si++]; l[i] = tree.s[si++]; r[i] = tree.s[si++]; v[i] = 0; }
+    }
+    return { f: f, b: b, l: l, r: r, v: v };
+  }
+
+  /** The model in its stored form: same trees, roughly 40% fewer bytes. */
+  BO.pack = function (model) {
+    return Object.assign({}, model, {
+      trees: model.trees.map((round) => round.map(packTree)),
+      predict: undefined
+    });
+  };
+
   /* ------------------------------------------------------------- softmax */
 
   function softmaxInto(z, out, K, off) {
@@ -316,13 +362,15 @@
    */
   BO.predictor = function (model) {
     const K = model.K, edges = model.edges, lr = model.learningRate;
+    // Expand the stored form once, here, rather than on every forecast.
+    const trees = model.trees.map((round) => round.map(unpackTree));
     return function (features) {
       const binRow = new Uint8Array(edges.length);
       for (let f = 0; f < edges.length; f++) binRow[f] = binValue(features[f], edges[f]);
       const z = new Float64Array(K);
       for (let k = 0; k < K; k++) z[k] = model.base[k];
-      for (let r = 0; r < model.trees.length; r++) {
-        const roundTrees = model.trees[r];
+      for (let r = 0; r < trees.length; r++) {
+        const roundTrees = trees[r];
         for (let k = 0; k < K; k++) z[k] += lr * predictTree(roundTrees[k], binRow);
       }
       let mx = -Infinity;

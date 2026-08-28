@@ -666,7 +666,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
   font-size: 13px;
 }
 .weight-label {
-  color: var(--text);
+  color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3867,87 +3867,146 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
 
   /**
    * One regression tree fitted to gradients and hessians by histogram search.
-   * `g` and `h` are flat arrays indexed by row.
+   *
+   * Nodes are emitted as five parallel arrays rather than as objects. That is
+   * not premature cleverness: the trained model ships inside the app as JSON,
+   * and an array-of-objects encoding of the same trees is roughly five times
+   * larger — megabytes of `{"leaf":false,"feat":` repeated a hundred thousand
+   * times. Flat arrays are also faster to walk.
+   *
+   *   f[i]  split feature, or -1 for a leaf
+   *   b[i]  split bin: go left when the row's bin <= b[i]
+   *   l[i]  left child index      r[i]  right child index
+   *   v[i]  leaf value (only meaningful where f[i] === -1)
    */
   function fitTree(B, g, h, rows, opts, featSubset, nBinsPerFeat) {
-    const l2 = opts.l2, nodes = [];
+    const l2 = opts.l2;
+    const f = [], b = [], l = [], r = [], v = [];
+    const round = opts.leafPrecision;
 
-    function leafValue(idxs) {
-      let sg = 0, sh = 0;
-      for (let i = 0; i < idxs.length; i++) { sg += g[idxs[i]]; sh += h[idxs[i]]; }
-      const v = -sg / (sh + l2);
-      return N.clamp(v, -opts.maxLeaf, opts.maxLeaf);
+    function emitLeaf(self, sg, sh) {
+      f[self] = -1; b[self] = 0; l[self] = 0; r[self] = 0;
+      const raw = N.clamp(-sg / (sh + l2), -opts.maxLeaf, opts.maxLeaf);
+      v[self] = Math.round(raw * round) / round;
     }
 
     function build(idxs, depth) {
-      const self = nodes.length;
-      nodes.push(null);
+      const self = f.length;
+      f.push(0); b.push(0); l.push(0); r.push(0); v.push(0);
+
       let sg = 0, sh = 0;
       for (let i = 0; i < idxs.length; i++) { sg += g[idxs[i]]; sh += h[idxs[i]]; }
 
       if (depth >= opts.maxDepth || idxs.length < 2 * opts.minSamplesLeaf) {
-        nodes[self] = { leaf: true, value: N.clamp(-sg / (sh + l2), -opts.maxLeaf, opts.maxLeaf) };
+        emitLeaf(self, sg, sh);
         return self;
       }
       const parentGain = (sg * sg) / (sh + l2);
 
       let best = null;
       for (let fi = 0; fi < featSubset.length; fi++) {
-        const f = featSubset[fi];
-        const nb = nBinsPerFeat[f];
+        const feat = featSubset[fi];
+        const nb = nBinsPerFeat[feat];
         const hg = new Float64Array(nb + 1);
         const hh = new Float64Array(nb + 1);
         const hc = new Int32Array(nb + 1);
         for (let i = 0; i < idxs.length; i++) {
-          const r = idxs[i], b = B[r][f];
-          hg[b] += g[r]; hh[b] += h[r]; hc[b]++;
+          const row = idxs[i], bin = B[row][feat];
+          hg[bin] += g[row]; hh[bin] += h[row]; hc[bin]++;
         }
         let gL = 0, hL = 0, cL = 0;
-        for (let b = 0; b < nb; b++) {
-          gL += hg[b]; hL += hh[b]; cL += hc[b];
+        for (let bin = 0; bin < nb; bin++) {
+          gL += hg[bin]; hL += hh[bin]; cL += hc[bin];
           if (cL < opts.minSamplesLeaf || hL < opts.minHessian) continue;
           const cR = idxs.length - cL;
           if (cR < opts.minSamplesLeaf) break;
           const gR = sg - gL, hR = sh - hL;
           if (hR < opts.minHessian) break;
           const gain = (gL * gL) / (hL + l2) + (gR * gR) / (hR + l2) - parentGain;
-          if (gain > opts.minGain && (!best || gain > best.gain)) best = { gain: gain, feat: f, bin: b };
+          if (gain > opts.minGain && (!best || gain > best.gain)) best = { gain: gain, feat: feat, bin: bin };
         }
       }
-      if (!best) {
-        nodes[self] = { leaf: true, value: N.clamp(-sg / (sh + l2), -opts.maxLeaf, opts.maxLeaf) };
-        return self;
-      }
+      if (!best) { emitLeaf(self, sg, sh); return self; }
+
       const left = [], right = [];
       for (let i = 0; i < idxs.length; i++) {
-        const r = idxs[i];
-        if (B[r][best.feat] <= best.bin) left.push(r); else right.push(r);
+        const row = idxs[i];
+        if (B[row][best.feat] <= best.bin) left.push(row); else right.push(row);
       }
-      if (!left.length || !right.length) {
-        nodes[self] = { leaf: true, value: N.clamp(-sg / (sh + l2), -opts.maxLeaf, opts.maxLeaf) };
-        return self;
-      }
-      nodes[self] = {
-        leaf: false, feat: best.feat, bin: best.bin,
-        left: build(left, depth + 1), right: build(right, depth + 1)
-      };
+      if (!left.length || !right.length) { emitLeaf(self, sg, sh); return self; }
+
+      f[self] = best.feat; b[self] = best.bin;
+      l[self] = build(left, depth + 1);
+      r[self] = build(right, depth + 1);
       return self;
     }
 
     build(rows, 0);
-    return nodes;
+
+    // A tree whose every leaf rounded to zero contributes nothing and is not
+    // worth the bytes; the caller drops it.
+    let dead = true;
+    for (let i = 0; i < v.length; i++) if (f[i] === -1 && v[i] !== 0) { dead = false; break; }
+    return dead ? null : { f: f, b: b, l: l, r: r, v: v };
   }
 
-  function predictTree(nodes, binRow) {
+  function predictTree(tree, binRow) {
+    if (!tree) return 0;
+    const f = tree.f, b = tree.b, l = tree.l, r = tree.r;
     let i = 0;
     for (let guard = 0; guard < 128; guard++) {
-      const nd = nodes[i];
-      if (nd.leaf) return nd.value;
-      i = binRow[nd.feat] <= nd.bin ? nd.left : nd.right;
+      if (f[i] === -1) return tree.v[i];
+      i = binRow[f[i]] <= b[i] ? l[i] : r[i];
     }
     return 0;
   }
   BO.predictTree = predictTree;
+
+  /* --------------------------------------------------- compact encoding */
+
+  /*
+   * The trained model ships inside the app, so its JSON size is a real cost.
+   * In the working form every node carries five numbers, but a leaf never uses
+   * `b`, `l` or `r` and an internal node never uses `v` — around 40% of the
+   * bytes are zeroes standing in for fields that do not apply.
+   *
+   * The stored form keeps only what each node type needs: `f` marks leaves
+   * with -1, `s` holds (bin, left, right) for the internal nodes in index
+   * order, and `v` holds the leaf values in index order. Reading `f` in order
+   * says which list the next entry comes from, so the working form is
+   * recovered exactly. It is expanded once when the model loads, never during
+   * a forecast.
+   */
+  function packTree(tree) {
+    if (!tree) return null;
+    const f = tree.f, out = { f: f, s: [], v: [] };
+    for (let i = 0; i < f.length; i++) {
+      if (f[i] === -1) out.v.push(tree.v[i]);
+      else out.s.push(tree.b[i], tree.l[i], tree.r[i]);
+    }
+    return out;
+  }
+
+  function unpackTree(tree) {
+    if (!tree) return null;
+    if (tree.b) return tree;                       // already in working form
+    const f = tree.f, n = f.length;
+    const b = new Array(n), l = new Array(n), r = new Array(n), v = new Array(n);
+    let si = 0, vi = 0;
+    for (let i = 0; i < n; i++) {
+      if (f[i] === -1) { b[i] = 0; l[i] = 0; r[i] = 0; v[i] = tree.v[vi++]; }
+      else { b[i] = tree.s[si++]; l[i] = tree.s[si++]; r[i] = tree.s[si++]; v[i] = 0; }
+    }
+    return { f: f, b: b, l: l, r: r, v: v };
+  }
+
+  /** The model in its stored form: same trees, roughly 40% fewer bytes. */
+  BO.pack = function (model) {
+    return Object.assign({}, model, {
+      trees: model.trees.map((round) => round.map(packTree)),
+      predict: undefined
+    });
+  };
 
   /* ------------------------------------------------------------- softmax */
 
@@ -3974,6 +4033,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
     opts = Object.assign({
       nRounds: 300, learningRate: 0.06, maxDepth: 6, minSamplesLeaf: 20,
       minHessian: 1e-3, l2: 1.0, minGain: 1e-8, maxLeaf: 4, nBins: 64,
+      leafPrecision: 10000,
       featureFraction: 0.8, rowFraction: 0.8, valFraction: 0.15,
       earlyStopping: 30, seed: 20260827, verbose: false
     }, opts || {});
@@ -4059,12 +4119,12 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
         for (let f = 0; f < nFeat; f++) if (rand() < opts.featureFraction) featSubset.push(f);
         if (!featSubset.length) for (let f = 0; f < nFeat; f++) featSubset.push(f);
 
-        const nodes = fitTree(B, g, hh, sub, opts, featSubset, nBinsPerFeat);
-        nodes.forEach(function (nd) { if (nd && !nd.leaf) importance[nd.feat]++; });
-        roundTrees.push(nodes);
+        const tree = fitTree(B, g, hh, sub, opts, featSubset, nBinsPerFeat);
+        if (tree) for (let i = 0; i < tree.f.length; i++) if (tree.f[i] !== -1) importance[tree.f[i]]++;
+        roundTrees.push(tree);
 
         // Apply to every row, training and validation alike.
-        for (let i = 0; i < nRows; i++) z[i * K + k] += opts.learningRate * predictTree(nodes, B[i]);
+        if (tree) for (let i = 0; i < nRows; i++) z[i * K + k] += opts.learningRate * predictTree(tree, B[i]);
       }
       trees.push(roundTrees);
 
@@ -4102,13 +4162,15 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
    */
   BO.predictor = function (model) {
     const K = model.K, edges = model.edges, lr = model.learningRate;
+    // Expand the stored form once, here, rather than on every forecast.
+    const trees = model.trees.map((round) => round.map(unpackTree));
     return function (features) {
       const binRow = new Uint8Array(edges.length);
       for (let f = 0; f < edges.length; f++) binRow[f] = binValue(features[f], edges[f]);
       const z = new Float64Array(K);
       for (let k = 0; k < K; k++) z[k] = model.base[k];
-      for (let r = 0; r < model.trees.length; r++) {
-        const roundTrees = model.trees[r];
+      for (let r = 0; r < trees.length; r++) {
+        const roundTrees = trees[r];
         for (let k = 0; k < K; k++) z[k] += lr * predictTree(roundTrees[k], binRow);
       }
       let mx = -Infinity;
@@ -7133,7 +7195,7 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
       croston: 3, sba: 3, tsb: 4,
       hw_add: 5, hw_add_damped: 6, hw_mult: 6, hw_mult_damped: 7, theta_classic: 3, bagged_ets: 7,
       fourier: 5, ets_auto: 6, arima_auto: 7, stl_ets: 7, stl_arima: 8,
-      mstl_ets: 8, mstl_arima: 9, global_gbm: 9, ensemble: 9
+      mstl_ets: 8, mstl_arima: 9, global_gbm: 9, ensemble: 9, fforma: 9
     };
     let winner = rank[0];
     if (usedCV && winner.cv) {
@@ -7145,7 +7207,12 @@ table.data td.wrap { white-space: normal; min-width: 190px; }
         }
       });
     }
-    let bestSingle = winner;
+    // "Best individual method" means exactly that: the combinations are not
+    // candidates for it, or the page would offer the reader a combination as
+    // the alternative to a combination.
+    const singles = rank.filter((r) => r.id !== 'fforma' && r.id !== 'ensemble');
+    let bestSingle = singles.length ? singles[0] : winner;
+    if (winner.id !== 'fforma' && winner.id !== 'ensemble') bestSingle = winner;
 
     /* Combination beats selection. On 700 real M4 series, picking the single
        best method by cross-validation lost to combining on every sample tested:

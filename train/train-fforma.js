@@ -68,7 +68,9 @@ const model = BO.trainSoftmax(X, L, {
   nRounds: +(process.env.ROUNDS || 400),
   learningRate: +(process.env.LR || 0.06),
   maxDepth: +(process.env.DEPTH || 6),
-  minSamplesLeaf: 25,
+  minSamplesLeaf: +(process.env.MINLEAF || 25),
+  nBins: +(process.env.BINS || 64),
+  leafPrecision: +(process.env.PRECISION || 10000),
   l2: 1.0,
   featureFraction: 0.8,
   rowFraction: 0.8,
@@ -95,12 +97,13 @@ imp.slice(0, 12).forEach((r) => console.log('  ' + r.name.padEnd(20) + r.count))
 
 /* ------------------------------------------------------------------ emit */
 
+const packed = BO.pack(model);
 const payload = {
   kind: model.kind, version: model.version,
   K: model.K, nFeat: model.nFeat,
   edges: model.edges, base: model.base,
   learningRate: model.learningRate,
-  trees: model.trees,
+  trees: packed.trees,
   nRounds: model.nRounds,
   valObjective: model.valObjective,
   importance: model.importance,
