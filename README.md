@@ -302,10 +302,14 @@ copy-to-clipboard fallback, so export is never a dead button.
 ## Development
 
 ```
-node test/run-tests.js   # 299 checks over the numerical core
-node test/backtest.js    # accuracy against held-out synthetic data (REPS=32 for a tighter estimate)
-node test/m4-benchmark.js Quarterly 500 20260827   # accuracy against real M4 competition data
-node build.js            # rebuild dist/forecast-studio.html from src/
+node test/run-tests.js                          # 333 checks over the numerical core
+node test/backtest.js                           # regression check against synthetic data
+node test/m4-benchmark.js Quarterly 250 777     # the whole pipeline, on real held-out M4 series
+node test/m4-metalearner.js Quarterly 3000 4242 # the meta-learner alone, at large sample
+node build.js                                   # rebuild dist/forecast-studio.html from src/
+
+sh train/build-all.sh                           # rebuild the training corpus from M4 (~1 hour)
+node train/train-fforma.js                      # retrain, emitting src/js/38-fforma-model.js
 ```
 
 ### Measured accuracy on real competition data
@@ -322,36 +326,52 @@ OWA 1.000 by construction, so every other number is read against it: **below 1
 beats the benchmark.** The data is not vendored; the file header says where to
 fetch it.
 
-Two held-out samples, on a seed never used while developing the selection rule —
-500 Quarterly series (h = 8) and 300 Monthly series (h = 18):
+**Every series used to train the meta-learner is excluded.** Training series are
+recorded by id and the benchmark refuses to run at all if it cannot identify
+them. Scoring a meta-learner on its own training data is the easiest way to
+produce a flattering number and the only way to guarantee a meaningless one.
 
-| | Quarterly OWA | Monthly OWA |
-|---|---|---|
-| **Forecast Studio** | **0.901** | **0.858** |
-| Theta | 0.896 | 0.905 |
-| auto-ETS | 0.923 | 0.883 |
-| auto-ARIMA | 0.953 | 0.870 |
-| Naive2 (reference) | 1.000 | 1.000 |
-| seasonal naïve | 1.167 | 1.175 |
+8,000 held-out series:
 
-Read this honestly. On **Monthly** the pipeline beats every individual method in
-its own roster, Theta included, by a margin that is real: paired per series,
-−0.047 ± 0.023 against Theta (t = −2.09), better on 183 of 300 series. On
-**Quarterly** it is a dead heat with Theta — +0.005 ± 0.017, better on 260 of
-500 — which means that on short quarterly histories the whole apparatus buys
-nothing over simply running Theta. That is the clearest remaining weakness and
-it is stated here rather than averaged away.
+| | Yearly (3,000) | Quarterly (3,000) | Monthly (2,000) |
+|---|---|---|---|
+| **Forecast Studio** | **0.834** | **0.867** | **0.882** |
+| Theta | 0.846 | 0.892 | 0.900 |
+| equal-weight roster | 0.865 | 0.887 | 0.913 |
+| auto-ETS | 0.915 | 0.887 | 0.929 |
+| Naive2 (reference) | 1.000 | 1.000 | 1.000 |
 
-One caveat on comparability: Naive2 is recomputed on each sample, so these
+First on all three frequencies, 12–17% better than the benchmark. Paired per
+series, against the strongest references:
+
+| beaten reference | Yearly | Quarterly | Monthly |
+|---|---|---|---|
+| Theta | −0.012 (t = −1.5) | −0.025 (t = −5.9) | −0.018 (t = −2.6) |
+| auto-ETS | −0.080 (t = −8.9) | −0.020 (t = −2.9) | −0.047 (t = −5.5) |
+| equal-weight roster | −0.030 (t = −5.4) | −0.020 (t = −5.2) | −0.031 (t = −5.0) |
+
+The last row is the one that justifies the whole meta-learner. An
+**equal-weight combination of the same nine methods** is the honest null
+hypothesis: if a good score came only from averaging, the features and the
+booster would be ceremony around a mean. It does not. Learning the weights from
+the shape of the series beats averaging the identical roster on every frequency,
+each at t < −4.9. Combining helps; *learning what to combine* helps measurably
+more.
+
+**Two caveats, on the record.** Naive2 is recomputed on each sample, so these
 figures are not directly comparable to published full-corpus leaderboard
-numbers.
+numbers. And this is a faithful implementation of the method that placed second
+in M4, not a reproduction of its published score: it is trained on roughly a
+quarter of the corpus, with a nine-method roster and hand-chosen
+hyperparameters, where the original used the full corpus and tuned its own. It
+sits comfortably above the competition's combination benchmark and below its
+winners.
 
-**What this is not.** The M4 and M5 state of the art — ES-RNN, FFORMA — are
-meta-learners trained across the entire competition corpus, which learn which
-method to trust for which kind of series from tens of thousands of examples.
-Forecast Studio's global model learns only from the panel you upload. Closing
-that gap means shipping weights distilled from a large corpus, which is a
-different kind of artefact from a single file that sees only your data.
+`test/m4-metalearner.js` produces the large-sample tables above. It scores the
+meta-learner directly rather than the whole pipeline, which is the same
+measurement an order of magnitude cheaper — and not by assumption: on the
+full-pipeline runs the meta-learner won every single series, so the two rows
+agree to four decimals.
 
 ### How combination-over-selection was arrived at
 
@@ -388,7 +408,8 @@ On the three development samples this moved OWA from 0.984 → 0.948, 0.850 →
 
 ### Synthetic backtest
 
-`test/backtest.js` remains as a regression check, not as evidence of accuracy.
+`test/backtest.js` is a regression check, not evidence of accuracy — the real
+evidence is the M4 table above.
 It fits the pipeline on a training history and scores it against a tail it never
 saw, against three references fitted on exactly the same training data. Six
 worlds — quarterly infrastructure revenue, monthly retail, damped growth, a
